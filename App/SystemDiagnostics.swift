@@ -80,24 +80,43 @@ final class SystemDiagnostics: @unchecked Sendable {
             if let version = NSDictionary(contentsOfFile: "/System/Library/CoreServices/SystemVersion.plist") as? [String: Any] {
                 AppLog.record("系统诊断 · 系统版本 \(version["ProductVersion"] ?? "?")（构建 \(version["ProductBuildVersion"] ?? "?")）")
             }
+            cwCrumb("诊断·scanPaths")
             scanPaths()
+            cwCrumb("诊断·scanCarPlayComponents")
             scanCarPlayComponents()
+            cwCrumb("诊断·scanAllMachServices")
             scanAllMachServices()
+            cwCrumb("诊断·scanCoreAccessoriesClasses")
             scanCoreAccessoriesClasses()
+            cwCrumb("诊断·scanProcessTable")
             scanProcessTable()
+            cwCrumb("诊断·scanRemoteProcessImages")
             scanRemoteProcessImages()
+            cwCrumb("诊断·scanSharedCache")
             scanSharedCache()
+            cwCrumb("诊断·scanFrameworkIntrospection")
             scanFrameworkIntrospection()
+            cwCrumb("诊断·scanSocketTable")
             scanSocketTable()
+            cwCrumb("诊断·scanKeychainGroups")
             scanKeychainGroups()
+            cwCrumb("诊断·scanPortOccupancy")
             scanPortOccupancy([7000, 49152, 53000, 3689, 8866, 8009, 47998, 4000, 4010, 61500, 47000])
+            cwCrumb("诊断·scanEntitlements")
             scanEntitlements()
+            cwCrumb("诊断·scanComponentDirectories")
             scanComponentDirectories()
+            cwCrumb("诊断·scanCarPlayPreferenceFiles")
             scanCarPlayPreferenceFiles()
+            cwCrumb("诊断·scanLogDirectories")
             scanLogDirectories()
+            cwCrumb("诊断·scanPreferences")
             scanPreferences()
+            cwCrumb("诊断·scanDaemons")
             scanDaemons()
+            cwCrumb("诊断·scanCarplayBinary")
             scanCarplayBinary()
+            cwCrumb("诊断·scanUnifiedLog")
             scanUnifiedLog()
             AppLog.record("系统诊断扫描结束")
         }
@@ -781,6 +800,7 @@ final class SystemDiagnostics: @unchecked Sendable {
     func captureNetwork(interface: String, seconds: Int, completion: (() -> Void)? = nil) {
         captureQueue.async { [self] in
             defer { completion?() }
+            cwCrumb("诊断·captureNetwork")
             guard FileManager.default.fileExists(atPath: "/usr/sbin/tcpdump") else {
                 AppLog.record("网络抓包跳过 · 本机没有 /usr/sbin/tcpdump（只能靠监听器和回连自测间接判断）")
                 return
@@ -799,6 +819,7 @@ final class SystemDiagnostics: @unchecked Sendable {
     func udpProbe(completion: (() -> Void)? = nil) {
         captureQueue.async { [self] in
             defer { completion?() }
+            cwCrumb("诊断·udpProbe")
             logBlock("UDP 套接字表", DirectAccessoryTransport.udpSocketTableSummary())
             // 5353 不在此探测：mdnsQuery 并发 bind 5353，两个探针互抢会让结果变成假“被独占”。
             // 5353 的占用情况由 mdnsQuery 自己的 bind 结果给出。
@@ -843,6 +864,7 @@ final class SystemDiagnostics: @unchecked Sendable {
     func mdnsQuery(names: [String], seconds: Int, completion: (() -> Void)? = nil) {
         captureQueue.async { [self] in
             defer { completion?() }
+            cwCrumb("诊断·mdnsQuery")
             let fd = socket(AF_INET, SOCK_DGRAM, 0)
             guard fd >= 0 else {
                 AppLog.record("mDNS 查询 · socket 失败 errno \(errno)")
@@ -985,6 +1007,7 @@ final class SystemDiagnostics: @unchecked Sendable {
     /// 会话在到达 0x4301 之前就失败。这里只读状态、不扫描，3 秒内收口。
     func bluetoothState(seconds: Int, completion: (() -> Void)? = nil) {
         DispatchQueue.main.async { [self] in
+            cwCrumb("诊断·bluetoothState")
             let probe = BluetoothStateProbe()
             bluetoothProbe = probe
             probe.start(seconds: seconds) {
@@ -1001,6 +1024,7 @@ final class SystemDiagnostics: @unchecked Sendable {
     func listenDarwinNotifications(seconds: Int, completion: (() -> Void)? = nil) {
         captureQueue.async { [self] in
             defer { completion?() }
+            cwCrumb("诊断·darwinNotify")
             let names = ["com.apple.carplayd.sessionStarted",
                          "com.apple.carplayd.sessionStart",
                          "com.apple.carplayd.sessionRequested",
@@ -1036,6 +1060,7 @@ final class SystemDiagnostics: @unchecked Sendable {
     /// bind 失败也是证据——说明已有进程占着这个端口。
     func listenProbePorts(_ ports: [UInt16], seconds: Int, completion: (() -> Void)? = nil) {
         captureQueue.async { [self] in
+            cwCrumb("诊断·listenPorts")
             var descriptors: [Int32] = []
             for port in ports {
                 let fd = socket(AF_INET, SOCK_STREAM, 0)
@@ -1106,6 +1131,7 @@ final class SystemDiagnostics: @unchecked Sendable {
     func browseCarPlayServices(seconds: Int, completion: (() -> Void)? = nil) {
         // NetServiceBrowser 依赖 run loop，必须在主线程启动。
         DispatchQueue.main.async { [self] in
+            cwCrumb("诊断·bonjourBrowse")
             let probe = BonjourBrowseProbe()
             bonjourProbe = probe
             probe.start(types: ["_carplay._tcp.", "_carplay-rtsp._tcp.", "_airplay._tcp.",
@@ -1121,6 +1147,7 @@ final class SystemDiagnostics: @unchecked Sendable {
     func selfConnectTest(port: UInt16, completion: (() -> Void)? = nil) {
         captureQueue.async {
             defer { completion?() }
+            cwCrumb("诊断·selfConnect")
             let fd = socket(AF_INET, SOCK_STREAM, 0)
             guard fd >= 0 else {
                 AppLog.record("回连自测 · socket 创建失败（errno \(errno)）")
@@ -1152,6 +1179,7 @@ final class SystemDiagnostics: @unchecked Sendable {
     func kickstartCarPlayDaemon(completion: (() -> Void)? = nil) {
         captureQueue.async { [self] in
             defer { completion?() }
+            cwCrumb("诊断·kickstart")
             AppLog.record("carplayd 启动实验 · launchctl kickstart system/com.apple.carplayd")
             run(command: "launchctl kickstart system/com.apple.carplayd 2>&1; echo 退出码=$?",
                 maxSeconds: 6, maxLines: 20, tag: "carplayd 启动实验")
@@ -1182,6 +1210,7 @@ final class SystemDiagnostics: @unchecked Sendable {
     func probeCarPlayXPC(completion: (() -> Void)? = nil) {
         captureQueue.async { [self] in
             defer { completion?() }
+            cwCrumb("诊断·xpcProbe")
             let candidates = [
                 "com.apple.carplayd",
                 "com.apple.carplayd.app.service",

@@ -6,11 +6,15 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <mach/mach.h>
+#import <pthread.h>
+#import <signal.h>
 #import <Security/Security.h>
 #import <stdlib.h>
 #import <string.h>
 #import <sys/sysctl.h>
 #import <sys/types.h>
+#import <sys/ucontext.h>
+#import <unistd.h>
 
 // Not in the public iOS SDK headers, but exported by libsystem_kernel. The iOS SDK
 // ships no <libproc.h>, so the proc_* entry points this file uses are declared here
@@ -68,6 +72,151 @@ int CWDarwinNotifyRegister(NSString *name, dispatch_queue_t queue, void (^handle
 
 void CWDarwinNotifyCancel(int token) {
     if (token > 0) notify_cancel(token);
+}
+
+#pragma mark - 崩溃现场
+
+// The crash log needs async-signal-safe code only: no ObjC, no allocation, no locks.
+// The breadcrumb buffer is written on any thread and read from the signal handler; a
+// torn read is acceptable because the text is evidence, not control flow.
+static volatile int CWCrashLogFD = -1;
+static char CWCrashCrumbBuffer[192] = "启动";
+static volatile uint64_t CWCrashCrumbThread = 0;
+static volatile uint64_t CWCrashCrumbTick = 0;
+
+void CWCrashSetLogFD(int fd) { CWCrashLogFD = fd; }
+
+void CWCrashBreadcrumb(const char *crumb) {
+    if (crumb == NULL) return;
+    size_t length = strnlen(crumb, sizeof(CWCrashCrumbBuffer) - 1);
+    memcpy(CWCrashCrumbBuffer, crumb, length);
+    CWCrashCrumbBuffer[length] = '\0';
+    CWCrashCrumbThread = (uint64_t)(uintptr_t)pthread_self();
+    CWCrashCrumbTick++;
+}
+
+typedef struct {
+    char bytes[2048];
+    size_t count;
+} CWCrashText;
+
+static void CWCrashAppend(CWCrashText *buffer, const char *text) {
+    size_t length = strlen(text);
+    if (buffer->count + length >= sizeof(buffer->bytes)) return;
+    memcpy(buffer->bytes + buffer->count, text, length);
+    buffer->count += length;
+}
+
+static void CWCrashAppendHex(CWCrashText *buffer, uint64_t value) {
+    static const char digits[] = "0123456789abcdef";
+    char text[19] = "0x0000000000000000";
+    for (int index = 0; index < 16; index++) {
+        text[2 + index] = digits[(value >> ((15 - index) * 4)) & 0xF];
+    }
+    CWCrashAppend(buffer, text);
+}
+
+static void CWCrashAppendDecimal(CWCrashText *buffer, uint64_t value) {
+    char reversed[21];
+    int length = 0;
+    if (value == 0) reversed[length++] = '0';
+    while (value > 0 && length < 20) {
+        reversed[length++] = (char)('0' + (value % 10));
+        value /= 10;
+    }
+    char text[21];
+    for (int index = 0; index < length; index++) text[index] = reversed[length - 1 - index];
+    text[length] = '\0';
+    CWCrashAppend(buffer, text);
+}
+
+static void CWCrashSignalHandler(int number, siginfo_t *info, void *context) {
+    CWCrashText buffer;
+    buffer.count = 0;
+    CWCrashAppend(&buffer, "\n!!! 崩溃现场 · ");
+    const char *name = "信号";
+    switch (number) {
+        case SIGABRT: name = "SIGABRT（异常中止）"; break;
+        case SIGSEGV: name = "SIGSEGV（访问非法内存）"; break;
+        case SIGBUS: name = "SIGBUS（总线错误）"; break;
+        case SIGILL: name = "SIGILL（非法指令）"; break;
+        case SIGFPE: name = "SIGFPE（算术异常）"; break;
+        case SIGTRAP: name = "SIGTRAP（陷阱）"; break;
+        default: break;
+    }
+    CWCrashAppend(&buffer, name);
+    CWCrashAppend(&buffer, " · 崩溃线程 ");
+    CWCrashAppendHex(&buffer, (uint64_t)(uintptr_t)pthread_self());
+    if (info != NULL) {
+        CWCrashAppend(&buffer, " · 错误地址 ");
+        CWCrashAppendHex(&buffer, (uint64_t)(uintptr_t)info->si_addr);
+    }
+    CWCrashAppend(&buffer, "\n   最后阶段（线程 ");
+    CWCrashAppendHex(&buffer, CWCrashCrumbThread);
+    CWCrashAppend(&buffer, " 序号 ");
+    CWCrashAppendDecimal(&buffer, CWCrashCrumbTick);
+    CWCrashAppend(&buffer, "）：");
+    CWCrashAppend(&buffer, CWCrashCrumbBuffer);
+    CWCrashAppend(&buffer, "\n");
+    // Write the phase evidence before touching the stack: a frame walk over a corrupted
+    // stack can fault again, and then the crumb would be lost with it.
+    if (CWCrashLogFD >= 0) {
+        ssize_t written = write(CWCrashLogFD, buffer.bytes, buffer.count);
+        (void)written;
+    }
+#if defined(__arm64__)
+    ucontext_t *state = (ucontext_t *)context;
+    if (state != NULL) {
+        uint64_t pc = state->uc_mcontext->__ss.__pc;
+        uint64_t lr = state->uc_mcontext->__ss.__lr;
+        uint64_t fp = state->uc_mcontext->__ss.__fp;
+        uint64_t sp = state->uc_mcontext->__ss.__sp;
+        CWCrashText tail;
+        tail.count = 0;
+        CWCrashAppend(&tail, "   寄存器 pc ");
+        CWCrashAppendHex(&tail, pc);
+        CWCrashAppend(&tail, " lr ");
+        CWCrashAppendHex(&tail, lr);
+        CWCrashAppend(&tail, " fp ");
+        CWCrashAppendHex(&tail, fp);
+        CWCrashAppend(&tail, " sp ");
+        CWCrashAppendHex(&tail, sp);
+        CWCrashAppend(&tail, "\n   帧链");
+        uint64_t previous = sp;
+        uint64_t frame = fp;
+        // Frame pointers grow towards higher addresses; a chain that stops growing or
+        // loses 16-byte alignment is already outside the real stack.
+        for (int depth = 0; depth < 16; depth++) {
+            if (frame == 0 || (frame & 0xF) != 0 || frame < previous) break;
+            uint64_t *entry = (uint64_t *)(uintptr_t)frame;
+            CWCrashAppend(&tail, " ← ");
+            CWCrashAppendHex(&tail, entry[1]);
+            previous = frame;
+            frame = entry[0];
+        }
+        CWCrashAppend(&tail, "\n");
+        if (CWCrashLogFD >= 0) {
+            ssize_t written = write(CWCrashLogFD, tail.bytes, tail.count);
+            (void)written;
+        }
+    }
+#endif
+    // Let the system produce its own crash report too: the .ips carries a symbolized
+    // backtrace, which makes the raw frame addresses above verifiable.
+    signal(number, SIG_DFL);
+    raise(number);
+}
+
+void CWCrashInstallHandlers(void) {
+    struct sigaction action;
+    memset(&action, 0, sizeof(action));
+    action.sa_sigaction = CWCrashSignalHandler;
+    action.sa_flags = SA_SIGINFO;
+    sigemptyset(&action.sa_mask);
+    int numbers[] = {SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP};
+    for (size_t index = 0; index < sizeof(numbers) / sizeof(numbers[0]); index++) {
+        sigaction(numbers[index], &action, NULL);
+    }
 }
 
 // libxpc exports the Mach-service constructor, but the iOS SDK marks it and
@@ -161,22 +310,27 @@ static NSString *DescribeObject(id object) {
     dispatch_async(dispatch_get_main_queue(), ^{ block(text); });
 }
 - (void)propertiesDidChange:(void *)properties forConnectionWithUUID:(void *)uuid previousProperties:(void *)previous {
+    CWCrashBreadcrumb("ACC委托·连接属性变化");
     [self reportLine:[NSString stringWithFormat:@"ACC 委托 · 连接 %@ 属性变化：%@（之前 %@）",
         DescribeArgument(uuid), DescribeArgument(properties), DescribeArgument(previous)]];
 }
 - (void)propertiesDidChange:(void *)properties forEndpointWithUUID:(void *)uuid previousProperties:(void *)previous connectionUUID:(void *)connection {
+    CWCrashBreadcrumb("ACC委托·端点属性变化");
     [self reportLine:[NSString stringWithFormat:@"ACC 委托 · 端点 %@（连接 %@）属性变化：%@（之前 %@）",
         DescribeArgument(uuid), DescribeArgument(connection), DescribeArgument(properties), DescribeArgument(previous)]];
 }
 - (void)authStateDidChange:(void *)state forConnectionWithUUID:(void *)uuid previousAuthState:(void *)previous authType:(void *)type {
+    CWCrashBreadcrumb("ACC委托·认证状态变化");
     [self reportLine:[NSString stringWithFormat:@"ACC 委托 · 连接 %@ 认证状态变化：%@（之前 %@，authType %@）",
         DescribeArgument(uuid), DescribeArgument(state), DescribeArgument(previous), DescribeArgument(type)]];
 }
 - (void)connectionIsAuthenticated:(void *)uuid {
+    CWCrashBreadcrumb("ACC委托·connectionIsAuthenticated");
     [self reportLine:[NSString stringWithFormat:@"ACC 委托 · connectionIsAuthenticated %@",
         DescribeArgument(uuid)]];
 }
 - (void)connectionWasAuthenticated:(void *)uuid {
+    CWCrashBreadcrumb("ACC委托·connectionWasAuthenticated");
     [self reportLine:[NSString stringWithFormat:@"ACC 委托 · connectionWasAuthenticated %@",
         DescribeArgument(uuid)]];
 }
@@ -286,6 +440,7 @@ static Class ACCClientClass(void) {
     return out;
 }
 + (NSArray<NSDictionary<NSString *, id> *> *)processSnapshot {
+    CWCrashBreadcrumb("探针·内核进程表");
     NSMutableArray<NSDictionary<NSString *, id> *> *rows = [NSMutableArray array];
     int capacity = 4096;
     pid_t *pids = calloc((size_t)capacity, sizeof(pid_t));
@@ -342,6 +497,7 @@ static Class ACCClientClass(void) {
     return [matched componentsJoinedByString:@"｜"];
 }
 + (NSString *)ownEntitlements {
+    CWCrashBreadcrumb("探针·SecTask权限");
     typedef void *(*CreateFromSelf)(const void *);
     typedef void *(*CopyValue)(void *, void *, void *);
     void *security = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY);
@@ -385,6 +541,7 @@ static NSString *ReadRemoteString(mach_port_t task, uint64_t address, size_t lim
     return result;
 }
 + (NSString *)remoteImageListForProcessNames:(NSArray<NSString *> *)names {
+    CWCrashBreadcrumb("探针·远程镜像");
     NSMutableString *out = [NSMutableString string];
     NSArray<NSDictionary<NSString *, id> *> *rows = [self processSnapshot];
     for (NSString *needle in names) {
@@ -397,6 +554,7 @@ static NSString *ReadRemoteString(mach_port_t task, uint64_t address, size_t lim
             if (!match) { [out appendFormat:@"%@：进程表无此进程；", needle]; continue; }
             pid_t pid = (pid_t)[match[@"pid"] intValue];
             mach_port_t task = MACH_PORT_NULL;
+            CWCrashBreadcrumb([NSString stringWithFormat:@"探针·task_for_pid %@(%d)", needle, (int)pid].UTF8String);
             int tfp = task_for_pid(mach_task_self(), (int)pid, &task);
             if (tfp != 0 || task == MACH_PORT_NULL) {
                 [out appendFormat:@"%@(pid %d)：task_for_pid 失败 %d；", needle, (int)pid, tfp];
@@ -458,6 +616,7 @@ static NSString *ReadRemoteString(mach_port_t task, uint64_t address, size_t lim
     return out;
 }
 + (NSString *)sharedCacheContainment {
+    CWCrashBreadcrumb("探针·共享缓存");
     void *handle = dlopen("/usr/lib/system/libdyld.dylib", RTLD_LAZY);
     typedef BOOL (*ContainsPath)(const char *);
     ContainsPath contains = handle ? (ContainsPath)dlsym(handle, "_dyld_shared_cache_contains_path") : NULL;
@@ -484,6 +643,7 @@ static NSString *ReadRemoteString(mach_port_t task, uint64_t address, size_t lim
     return [lines componentsJoinedByString:@"，"];
 }
 + (NSString *)frameworkClassSummary {
+    CWCrashBreadcrumb("探针·框架类枚举");
     NSMutableString *out = [NSMutableString string];
     NSArray<NSString *> *paths = @[
         @"/System/Library/PrivateFrameworks/CarPlay.framework/CarPlay",
@@ -554,6 +714,7 @@ static NSString *ReadRemoteString(mach_port_t task, uint64_t address, size_t lim
     return out;
 }
 + (NSString *)tcpSocketTableSummary {
+    CWCrashBreadcrumb("探针·TCP套接字表");
     size_t length = 0;
     int result = sysctlbyname("net.inet.tcp.pcblist", NULL, &length, NULL, 0);
     if (result != 0 || length == 0)
@@ -587,6 +748,7 @@ static NSString *ReadRemoteString(mach_port_t task, uint64_t address, size_t lim
             length, records, samples];
 }
 + (NSString *)udpSocketTableSummary {
+    CWCrashBreadcrumb("探针·UDP套接字表");
     size_t length = 0;
     int result = sysctlbyname("net.inet.udp.pcblist", NULL, &length, NULL, 0);
     if (result != 0 || length == 0)
@@ -620,6 +782,7 @@ static NSString *ReadRemoteString(mach_port_t task, uint64_t address, size_t lim
             length, records, samples];
 }
 + (NSString *)keychainSummary {
+    CWCrashBreadcrumb("探针·钥匙串");
     NSMutableString *out = [NSMutableString string];
     NSArray<NSString *> *groups = @[@"apple-isc-keychain", @"com.apple.token",
                                     @"com.apple.carplay", @"com.apple.carplayd", @"com.apple.airplay"];
@@ -669,6 +832,7 @@ static NSString *ReadRemoteString(mach_port_t task, uint64_t address, size_t lim
     NSMutableString *out = [NSMutableString string];
     for (NSUInteger type = 0; type <= 5; type++) {
         @try {
+            CWCrashBreadcrumb([NSString stringWithFormat:@"类型扫描·type %lu", (unsigned long)type].UTF8String);
             NSString *identifier = [NSString stringWithFormat:@"CarWithinSweep%lu", (unsigned long)type];
             id created = ((id (*)(id, SEL, NSUInteger, id))objc_msgSend)(client,
                 NSSelectorFromString(@"createConnectionWithType:andIdentifier:"), type, identifier);
@@ -690,6 +854,7 @@ static NSString *ReadRemoteString(mach_port_t task, uint64_t address, size_t lim
 }
 + (void)xpcProbe:(NSString *)service log:(void (^)(NSString *))log {
     if (service.length == 0 || !log) return;
+    CWCrashBreadcrumb([NSString stringWithFormat:@"探针·XPC %@", service].UTF8String);
     if (!CWLoadXPC()) {
         log([NSString stringWithFormat:@"XPC 连接 · %@：libxpc 符号不可用，跳过", service]);
         return;
@@ -777,6 +942,7 @@ static NSString *ReadRemoteString(mach_port_t task, uint64_t address, size_t lim
         }
         // Try connection type 2, then 1; the Wi-Fi endpoint uses transport type 2.
         // Which one the OS accepts is logged because iOS 15 may fall back to type 1.
+        CWCrashBreadcrumb("transport·建连接");
         id connection = ((id (*)(id, SEL, NSUInteger, id))objc_msgSend)(self.client, NSSelectorFromString(create), 2, identifier);
         NSUInteger usedType = 2;
         if (!connection) {
@@ -805,12 +971,15 @@ static NSString *ReadRemoteString(mach_port_t task, uint64_t address, size_t lim
         // Transport callback signature: v32@?0@\"NSString\"8@\"NSString\"16@\"NSData\"24.
         void (^handler)(NSString *, NSString *, NSData *) = ^(NSString *a, NSString *b, NSData *data) {
             if (![data isKindOfClass:NSData.class] || data.length > 65536) return;
+            CWCrashBreadcrumb("transport·收数据块");
             NSData *copy = [data copy];
             dispatch_async(dispatch_get_main_queue(), ^{
+                CWCrashBreadcrumb("transport·投递数据块");
                 DirectAccessoryTransport *strongSelf = weakSelf;
                 if ([strongSelf.generation isEqual:generation] && strongSelf.onData) strongSelf.onData(copy);
             });
         };
+        CWCrashBreadcrumb("transport·建端点");
         id result = ((id (*)(id, SEL, NSUInteger, NSUInteger, id, id, id, BOOL))objc_msgSend)(
             self.client, NSSelectorFromString(endpoint), transportType, 4, nil, handler, self.connection, YES);
         if (![result isKindOfClass:NSString.class]) {
@@ -832,6 +1001,7 @@ static NSString *ReadRemoteString(mach_port_t task, uint64_t address, size_t lim
         return;
     }
     @try {
+        CWCrashBreadcrumb([NSString stringWithFormat:@"dump·%@", name].UTF8String);
         id result = ((id (*)(id, SEL, id))objc_msgSend)(self.client, NSSelectorFromString(name), argument);
         [self reportDiag:[NSString stringWithFormat:@"%@ · %@：%@", label, argument, DescribeObject(result)]];
     } @catch (NSException *exception) {
@@ -847,10 +1017,12 @@ static NSString *ReadRemoteString(mach_port_t task, uint64_t address, size_t lim
                              @"setHandler:forConnectionProperty:",
                              @"setHandler:forEndpointProperty:"]) {
         SEL selector = NSSelectorFromString(name);
+        CWCrashBreadcrumb([NSString stringWithFormat:@"签名·查方法 %@", name].UTF8String);
         if (![self.client respondsToSelector:selector]) {
             [self reportDiag:[NSString stringWithFormat:@"ACC 方法缺失 · %@", name]];
             continue;
         }
+        CWCrashBreadcrumb([NSString stringWithFormat:@"签名·取签名 %@", name].UTF8String);
         NSMethodSignature *signature = [self.client methodSignatureForSelector:selector];
         NSMutableString *types = [NSMutableString string];
         for (NSUInteger index = 0; index < signature.numberOfArguments; index++) {
@@ -868,12 +1040,14 @@ static NSString *ReadRemoteString(mach_port_t task, uint64_t address, size_t lim
         return;
     }
     [self reportDiag:[NSString stringWithFormat:@"ACC 状态快照 · %@（连接 %@，端点 %@）", tag, self.connection, self.endpoint ?: @"无"]];
+    CWCrashBreadcrumb([NSString stringWithFormat:@"dumpConnectionState·%@", tag].UTF8String);
     [self dumpObjectMethod:@"identifierForConnectionWithUUID:" label:@"连接标识" argument:self.connection];
     [self dumpObjectMethod:@"propertiesForConnectionWithUUID:" label:@"连接属性" argument:self.connection];
     [self dumpObjectMethod:@"endpointUUIDsForConnectionWithUUID:" label:@"连接下端点" argument:self.connection];
     [self dumpObjectMethod:@"accessoryInfoForConnectionWithUUID:" label:@"连接配件信息" argument:self.connection];
     if (HasMethod(self.client, @"isConnectionAuthenticated:", 1)) {
         @try {
+            CWCrashBreadcrumb("dump·isConnectionAuthenticated");
             BOOL authenticated = ((BOOL (*)(id, SEL, id))objc_msgSend)(self.client,
                 NSSelectorFromString(@"isConnectionAuthenticated:"), self.connection);
             [self reportDiag:[NSString stringWithFormat:@"连接级认证 · isConnectionAuthenticated: %@",
@@ -887,6 +1061,7 @@ static NSString *ReadRemoteString(mach_port_t task, uint64_t address, size_t lim
     if (HasMethod(self.client, @"authStatusForConnectionWithUUID:authType:", 2)) {
         for (NSUInteger type = 0; type <= 7; type++) {
             @try {
+                CWCrashBreadcrumb([NSString stringWithFormat:@"dump·authStatus type %lu", (unsigned long)type].UTF8String);
                 NSInteger status = ((NSInteger (*)(id, SEL, id, NSUInteger))objc_msgSend)(self.client,
                     NSSelectorFromString(@"authStatusForConnectionWithUUID:authType:"), self.connection, type);
                 [self reportDiag:[NSString stringWithFormat:@"认证状态 · authType %lu → %ld", (unsigned long)type, (long)status]];
@@ -903,7 +1078,9 @@ static NSString *ReadRemoteString(mach_port_t task, uint64_t address, size_t lim
         [self dumpObjectMethod:@"accessoryInfoForEndpointWithUUID:" label:@"端点配件信息" argument:self.endpoint];
         [self dumpObjectMethod:@"connectionUUIDForEndpointWithUUID:" label:@"端点所属连接" argument:self.endpoint];
     }
+    CWCrashBreadcrumb("dump·dumpRuntime");
     [self dumpRuntime];
+    CWCrashBreadcrumb("dump·dumpSignatures");
     [self dumpSignatures];
 }
 - (NSString *)authSummary {
@@ -927,6 +1104,7 @@ static NSString *ReadRemoteString(mach_port_t task, uint64_t address, size_t lim
         [self reportDiag:@"ACC 自证 · setConnectionAuthenticated:state: 不可用"];
         return;
     }
+    CWCrashBreadcrumb("自证·取签名");
     NSMethodSignature *signature = [self.client methodSignatureForSelector:NSSelectorFromString(name)];
     NSInvocation *invocation = [NSInvocation invocationWithMethodSignature:signature];
     [invocation setSelector:NSSelectorFromString(name)];
@@ -960,7 +1138,9 @@ static NSString *ReadRemoteString(mach_port_t task, uint64_t address, size_t lim
     }
     [self reportDiag:[NSString stringWithFormat:@"ACC 自证 · 按真实签名填参（%@）调用 setConnectionAuthenticated:state:", plan]];
     @try {
+        CWCrashBreadcrumb("自证·invoke");
         [invocation invoke];
+        CWCrashBreadcrumb("自证·查结果");
         [self reportDiag:[NSString stringWithFormat:@"ACC 自证 · 调用完成，随后状态：%@", [self authSummary]]];
     } @catch (NSException *exception) {
         [self reportDiag:[NSString stringWithFormat:@"ACC 自证 · 调用异常 %@，随后状态：%@", exception.name, [self authSummary]]];
@@ -987,6 +1167,7 @@ static NSString *ReadRemoteString(mach_port_t task, uint64_t address, size_t lim
                 });
             };
             @try {
+                CWCrashBreadcrumb([NSString stringWithFormat:@"注册处理器·%@", key].UTF8String);
                 ((void (*)(id, SEL, id, id))objc_msgSend)(self.client, NSSelectorFromString(name), handler, key);
                 [self reportDiag:[NSString stringWithFormat:@"ACC 处理器 · 已为 %@ 注册 %@", key, [name containsString:@"Endpoint"] ? @"端点" : @"连接"]];
             } @catch (NSException *exception) {
@@ -1013,6 +1194,7 @@ static NSString *ReadRemoteString(mach_port_t task, uint64_t address, size_t lim
     SEL server = NSSelectorFromString(@"serverConnection");
     if ([self.client respondsToSelector:server]) {
         @try {
+            CWCrashBreadcrumb("dumpRuntime·serverConnection");
             id connection = ((id (*)(id, SEL))objc_msgSend)(self.client, server);
             [self reportDiag:[NSString stringWithFormat:@"ACC 服务连接 · %@", DescribeObject(connection)]];
             if (connection && [connection respondsToSelector:@selector(endpoint)]) {
@@ -1027,6 +1209,7 @@ static NSString *ReadRemoteString(mach_port_t task, uint64_t address, size_t lim
         SEL selector = NSSelectorFromString(name);
         if (![self.client respondsToSelector:selector]) continue;
         @try {
+            CWCrashBreadcrumb([NSString stringWithFormat:@"dumpRuntime·%@", name].UTF8String);
             id handlers = ((id (*)(id, SEL))objc_msgSend)(self.client, selector);
             [self reportDiag:[NSString stringWithFormat:@"ACC 变更处理器表 · %@：%@", name, DescribeObject(handlers)]];
         } @catch (NSException *exception) {
@@ -1050,6 +1233,7 @@ static NSString *ReadRemoteString(mach_port_t task, uint64_t address, size_t lim
     }
     NSDictionary *properties = @{key: value ?: NSNull.null};
     @try {
+        CWCrashBreadcrumb([NSString stringWithFormat:@"写属性·%@·%@", level, key].UTF8String);
         ((void (*)(id, SEL, id, id))objc_msgSend)(self.client, NSSelectorFromString(name), properties, target);
         [self reportDiag:[NSString stringWithFormat:@"ACC 写属性 · %@ %@ = %@ → 调用完成", level, key, value]];
         if (endpointLevel)
@@ -1071,6 +1255,7 @@ static NSString *ReadRemoteString(mach_port_t task, uint64_t address, size_t lim
 - (BOOL)sendData:(NSData *)data error:(NSError **)error {
     if (!self.endpoint || !self.client) return Failed(error, @"Direct transport is not open.");
     @try {
+        CWCrashBreadcrumb("transport·发送iAP2");
         ((void (*)(id, SEL, id, id))objc_msgSend)(self.client,
             NSSelectorFromString(@"processIncomingData:forEndpointWithUUID:"), data, self.endpoint);
         return YES;
@@ -1079,6 +1264,7 @@ static NSString *ReadRemoteString(mach_port_t task, uint64_t address, size_t lim
     }
 }
 - (void)stop {
+    CWCrashBreadcrumb("transport·stop");
     self.generation = nil;
     @try {
         if (self.client && HasMethod(self.client, @"setDelegate:", 1))

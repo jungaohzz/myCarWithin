@@ -52,6 +52,7 @@ final class SameDeviceProbe {
 
     func start(configuration: ReceiverConfiguration, identity: AccessoryIdentity, expectsLocalControl: Bool = true) {
         stop(); active = true; self.identity = identity; self.configuration = configuration
+        cwCrumb("本机CarPlay·启动")
         self.expectsLocalControl = expectsLocalControl
         startedAt = .now()
         let defaults = UserDefaults.standard
@@ -106,6 +107,7 @@ final class SameDeviceProbe {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
                 guard let self, self.active, self.generation == run else { return }
                 do {
+                    cwCrumb("本机CarPlay·发SYN")
                     let syn = IAP2Packet(control: 0x80, sequence: self.sequence, acknowledgement: 0, session: 0,
                         payload: Data([1, 5, 8, 0, 7, 0xd0, 0, 0xfa, 3, 3, 1, 0, 1]))
                     try self.transport.send(syn.encoded())
@@ -127,6 +129,7 @@ final class SameDeviceProbe {
         } catch { finish("本机传输失败：\(error.localizedDescription)") }
     }
     func stop() {
+        cwCrumb("本机CarPlay·停止")
         active = false; generation = UUID(); transport.stop(); transport.onData = nil; parser = IAP2Parser()
         heartbeatTimer?.cancel(); heartbeatTimer = nil
         identity = nil; configuration = nil; messageBytes = Data(); sequence = 0x10; acknowledgement = 0
@@ -156,6 +159,7 @@ final class SameDeviceProbe {
         stage("CarPlay 控制连接已建立，正在协商会话")
     }
     private func requestSession(_ configuration: ReceiverConfiguration) throws {
+        cwCrumb("iAP2·请求会话0x4301")
         let wifi: AccessoryMessages.WiFi?
         if experimentSkipWifi {
             wifi = nil
@@ -201,6 +205,7 @@ final class SameDeviceProbe {
         try transport.send(IAP2Packet(control: 0x40, sequence: sequence, acknowledgement: acknowledgement, session: 0).encoded())
     }
     private func send(_ message: IAP2Message) throws {
+        cwCrumb(String(format: "iAP2·发送0x%04X", message.id))
         sequence &+= 1
         let payload = try message.encoded()
         let fields = message.parameters
@@ -215,6 +220,7 @@ final class SameDeviceProbe {
     }
     private func receive(_ data: Data) {
         guard active else { return }
+        cwCrumb("iAP2·解析数据块")
         do {
             chunksReceived += 1
             if chunksReceived <= 4000 {
@@ -260,6 +266,7 @@ final class SameDeviceProbe {
     }
     private func handle(_ message: IAP2Message) throws {
         guard let identity, let configuration else { return }
+        cwCrumb(String(format: "iAP2·收包0x%04X", message.id))
         messagesReceived += 1
         let bytes = message.parameters.reduce(0) { $0 + $1.value.count }
         onLog?(String(format: "收到 iAP2 消息 0x%04X（%d 个参数，载荷合计 %d 字节）", message.id, message.parameters.count, bytes))
@@ -281,8 +288,12 @@ final class SameDeviceProbe {
             // iAP2 层认证刚通过：此刻 CoreAccessories 的连接级认证状态是最关键的证据，
             // 也是自证实验（把连接标成已认证）的最佳时机。
             transport.dumpConnectionState("iAP2 认证通过后")
-            if experimentAccSelfAuth { transport.attemptSelfAuthentication() }
+            if experimentAccSelfAuth {
+                cwCrumb("认证·自证实验")
+                transport.attemptSelfAuthentication()
+            }
             if experimentConnInitSelf {
+                cwCrumb("认证·连接iAP2_Initialized自填")
                 let accepted = transport.setConnectionProperty("iAP2_Initialized", value: NSNumber(value: true))
                 onLog?("连接属性自填 · iAP2_Initialized=true 调用\(accepted ? "完成" : "未发出")")
                 transport.dumpConnectionState("连接 iAP2_Initialized 自填后")
@@ -294,6 +305,7 @@ final class SameDeviceProbe {
             // 日志里端点属性 iAP2_Initialized 一直是 <null>：补一次显式写入，
             // 看 CoreAccessories 接受、拒绝还是忽略——三种结果都是证据。
             if experimentEndpointInitSelf {
+                cwCrumb("识别·端点iAP2_Initialized自填")
                 let accepted = transport.setEndpointProperty("iAP2_Initialized", value: NSNumber(value: true))
                 onLog?("端点属性自填 · iAP2_Initialized=true 调用\(accepted ? "完成" : "未发出")")
                 transport.dumpConnectionState("端点 iAP2_Initialized 自填后")

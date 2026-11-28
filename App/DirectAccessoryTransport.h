@@ -8,6 +8,15 @@ NS_ASSUME_NONNULL_BEGIN
 int CWDarwinNotifyRegister(NSString *name, dispatch_queue_t queue, void (^handler)(void));
 void CWDarwinNotifyCancel(int token);
 
+/// Crash evidence. A sigaction handler with SA_SIGINFO records, for the crashing thread:
+/// the signal, the fault address, pc/lr/fp/sp from the ucontext, a short frame-pointer
+/// walk, and the last breadcrumb (with its thread and sequence number). The old handler
+/// only wrote a fixed sentence, which said nothing about WHERE the process died.
+void CWCrashSetLogFD(int fd);
+void CWCrashInstallHandlers(void);
+/// Copies the text into a static buffer; the pointer only has to stay valid for the call.
+void CWCrashBreadcrumb(const char *crumb);
+
 /// Direct accessory transport. All methods and callbacks run on the main queue.
 @interface DirectAccessoryTransport : NSObject
 @property(nonatomic, copy, nullable) void (^onData)(NSData *data);
