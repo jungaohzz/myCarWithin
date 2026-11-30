@@ -1020,6 +1020,7 @@ static NSString *ReadRemoteString(mach_port_t task, uint64_t address, size_t lim
     @try {
         CWCrashBreadcrumb([NSString stringWithFormat:@"dump·%@", name].UTF8String);
         id result = ((id (*)(id, SEL, id))objc_msgSend)(self.client, NSSelectorFromString(name), argument);
+        CWCrashBreadcrumb([NSString stringWithFormat:@"dump·%@·已返回", name].UTF8String);
         [self reportDiag:[NSString stringWithFormat:@"%@ · %@：%@", label, argument, DescribeObject(result)]];
     } @catch (NSException *exception) {
         [self reportDiag:[NSString stringWithFormat:@"%@ · 调用异常 %@", label, exception.name]];
@@ -1177,6 +1178,7 @@ static NSString *ReadRemoteString(mach_port_t task, uint64_t address, size_t lim
         }
         for (NSString *key in groups[name]) {
             void (^handler)(void *) = ^(void *value) {
+                CWCrashBreadcrumb([NSString stringWithFormat:@"处理器回调·%@", key].UTF8String);
                 DirectAccessoryTransport *strongSelf = weakSelf;
                 if (!strongSelf) return;
                 dispatch_async(dispatch_get_main_queue(), ^{
@@ -1275,6 +1277,7 @@ static NSString *ReadRemoteString(mach_port_t task, uint64_t address, size_t lim
         CWCrashBreadcrumb("transport·发送iAP2");
         ((void (*)(id, SEL, id, id))objc_msgSend)(self.client,
             NSSelectorFromString(@"processIncomingData:forEndpointWithUUID:"), data, self.endpoint);
+        CWCrashBreadcrumb("transport·发送iAP2·已返回");
         return YES;
     } @catch (NSException *exception) {
         return Failed(error, [NSString stringWithFormat:@"CoreAccessories write exception: %@", exception.name]);
