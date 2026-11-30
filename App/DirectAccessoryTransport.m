@@ -303,6 +303,23 @@ static NSString *DescribeObject(id object) {
     }
 }
 
+/// For values the system passes INTO our handler blocks. Their ABI is unverified: the
+/// property-change callback has arrived as a raw integer (0x130) and as a non-heap
+/// non-object pointer (0xcd6870f20), and describing those as objects faults inside
+/// objc_msgSend — @try cannot catch SIGSEGV, so the app died on every launch. Compare the
+/// known CF singletons by address (no dereference), keep the small-int and malloc_size
+/// gates, and only then treat the value as an object.
+static NSString *DescribeCallbackValue(void *pointer) {
+    uintptr_t raw = (uintptr_t)pointer;
+    if (raw == 0) return @"nil";
+    if (pointer == (void *)kCFBooleanTrue) return @"kCFBooleanTrue";
+    if (pointer == (void *)kCFBooleanFalse) return @"kCFBooleanFalse";
+    if (pointer == (__bridge void *)@{}) return @"空字典单例";
+    if (raw < 0x10000) return [NSString stringWithFormat:@"数值 %lu", (unsigned long)raw];
+    if (malloc_size((const void *)raw) == 0) return [NSString stringWithFormat:@"非堆指针 0x%lx", (unsigned long)raw];
+    return DescribeObject((__bridge id)pointer);
+}
+
 @implementation ACCDelegateTrampoline
 - (void)reportLine:(NSString *)text {
     void (^block)(NSString *) = self.onLog;
@@ -1163,7 +1180,7 @@ static NSString *ReadRemoteString(mach_port_t task, uint64_t address, size_t lim
                 DirectAccessoryTransport *strongSelf = weakSelf;
                 if (!strongSelf) return;
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    [strongSelf reportDiag:[NSString stringWithFormat:@"ACC 处理器回调 · %@ = %@", key, DescribeObject((__bridge id)value)]];
+                    [strongSelf reportDiag:[NSString stringWithFormat:@"ACC 处理器回调 · %@ = %@", key, DescribeCallbackValue(value)]];
                 });
             };
             @try {
