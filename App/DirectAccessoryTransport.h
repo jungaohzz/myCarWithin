@@ -65,9 +65,11 @@ void CWCrashBreadcrumb(const char *crumb);
                                           deviceID:(NSString *)deviceID
                                               port:(NSUInteger)port
                                                log:(void (^)(NSString *message))log;
-/// Reads CARSessionStatus.currentSession: non-nil means carkitd opened a session
-/// object after our request — the direct "did the doorbell work" readback.
-+ (void)logCarKitSessionStatus:(NSString *)tag log:(void (^)(NSString *message))log;
+/// One snapshot of CARSessionStatus.currentSession: @"nil" for no session,
+/// otherwise a description with session details; nil means CARSessionStatus is
+/// structurally unavailable on this OS (permanently — caller should stop polling).
+/// A fresh instance per call reads the state as of the call, not a stale observer.
++ (nullable NSString *)carKitCurrentSessionSnapshot;
 /// Kernel process list via libproc. The ps/launchctl binaries are absent on iOS,
 /// so this is the only way to see whether iapd/carplay-like processes run at all.
 + (NSString *)processListSummary;

@@ -1265,46 +1265,32 @@ static NSData *CWPublicKeyFromBundledLeaf(void) {
 }
 // 按门铃后的系统侧回读：CARSessionStatus.currentSession 非 nil = 系统真的开了
 // 一个 CarPlay 会话对象（哪怕还没出画面）；始终 nil = carkitd 没接请求。
-+ (void)logCarKitSessionStatus:(NSString *)tag log:(void (^)(NSString *))log {
-    if (!log) return;
-    // 每秒轮询时结构性失败只记一次，避免 45 行同样的“类缺失”刷屏。
-    if (atomic_load(&CWCarKitStatusUnavailable)) return;
+// 0.1 秒轮询用：每次新建实例读的是当下状态（不依赖实例内部观察者是否及时更新），
+// 调用方负责变化检测与心跳，这里只返回一行快照；nil=结构性不可用（永久）。
++ (nullable NSString *)carKitCurrentSessionSnapshot {
+    if (atomic_load(&CWCarKitStatusUnavailable)) return nil;
     @try {
         dlopen("/System/Library/PrivateFrameworks/CarKit.framework/CarKit", RTLD_LAZY);
         Class cls = NSClassFromString(@"CARSessionStatus");
-        if (!cls) {
-            if (!atomic_exchange(&CWCarKitStatusUnavailable, true))
-                log([NSString stringWithFormat:@"CarKit 会话状态 · %@：CARSessionStatus 类缺失（后续轮询不再记录）", tag]);
-            return;
-        }
+        if (!cls) { atomic_store(&CWCarKitStatusUnavailable, true); return nil; }
         id status = [[cls alloc] init];
-        if (!status) {
-            if (!atomic_exchange(&CWCarKitStatusUnavailable, true))
-                log([NSString stringWithFormat:@"CarKit 会话状态 · %@：init 返回 nil（后续轮询不再记录）", tag]);
-            return;
-        }
+        if (!status) { atomic_store(&CWCarKitStatusUnavailable, true); return nil; }
         SEL currentSel = NSSelectorFromString(@"currentSession");
-        if (![status respondsToSelector:currentSel]) {
-            if (!atomic_exchange(&CWCarKitStatusUnavailable, true))
-                log([NSString stringWithFormat:@"CarKit 会话状态 · %@：currentSession 不可用（后续轮询不再记录）", tag]);
-            return;
-        }
+        if (![status respondsToSelector:currentSel]) { atomic_store(&CWCarKitStatusUnavailable, true); return nil; }
         id session = ((id (*)(id, SEL))objc_msgSend)(status, currentSel);
-        log([NSString stringWithFormat:@"CarKit 会话状态 · %@：currentSession = %@", tag, CWDescribeValue(session)]);
-        if (!session) return;
-        NSMutableString *detail = [NSMutableString string];
+        if (!session) return @"nil";
+        NSMutableString *detail = [NSMutableString stringWithFormat:@"currentSession=%@", CWDescribeValue(session)];
         for (NSString *getter in @[@"configuration", @"sessionConfiguration", @"sourceVersion", @"identifier"]) {
             SEL sel = NSSelectorFromString(getter);
             if (![session respondsToSelector:sel]) continue;
             @try {
                 id value = ((id (*)(id, SEL))objc_msgSend)(session, sel);
-                [detail appendFormat:@"%@=%@ ", getter, CWDescribeValue(value)];
-            } @catch (NSException *exception) { [detail appendFormat:@"%@=异常 ", getter]; }
+                [detail appendFormat:@" %@=%@", getter, CWDescribeValue(value)];
+            } @catch (NSException *exception) { [detail appendFormat:@" %@=异常", getter]; }
         }
-        if (detail.length > 0)
-            log([NSString stringWithFormat:@"CarKit 会话状态详情 · %@：%@", tag, detail]);
+        return detail;
     } @catch (NSException *exception) {
-        log([NSString stringWithFormat:@"CarKit 会话状态 · %@：异常 %@", tag, exception.name]);
+        return [NSString stringWithFormat:@"读取异常 %@", exception.name];
     }
 }
 - (void)reportDiag:(NSString *)text {

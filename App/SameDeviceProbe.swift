@@ -47,8 +47,8 @@ final class SameDeviceProbe {
     /// 0x4300 到达后调用 CarKit 自己的会话请求 API（CARSessionRequestClient）。
     private var experimentCarKitRequest = true
     private var carKitRequestTried = false
-    /// 按门铃后的每秒 currentSession 轮询：3 个采样点会漏掉短暂出现的会话对象，
-    /// 每秒读一次（廉价 objc 调用）才有完整时间线。
+    /// 按门铃后的 currentSession 轮询：固定采样点会漏掉短暂出现的会话对象，
+    /// 0.1 秒轮询 + 变化检测才有完整时间线（拒绝回滚可能只有几十毫秒）。
     private var sessionStatusTimer: DispatchSourceTimer?
     /// TCP 套接字表轮询的上次记录数。-2 表示还没采过基线。
     private var socketRecordsLast: Int = -2
@@ -469,26 +469,42 @@ final class SameDeviceProbe {
                         self?.onLog?(message)
                     }
                 }
-                // 按门铃后的系统侧回读：会话对象出现/消失的秒级时刻是“门开没开”
-                // 的最直接证据。3 个固定采样点会漏掉瞬时出现又消失的会话，改每秒轮询，
-                // 45 秒窗口对齐会话超时；结构性失败在 ObjC 侧只记一次。
+                // 按门铃后的系统侧回读：会话对象出现/消失的时刻是“门开没开”的最直接
+                // 证据。carkitd 拒绝并回滚可能只有几十毫秒，0.1 秒轮询给足余量
+                // （快于 0.1 秒的翻转还会由 CarKit 回调行兜底，两条独立通道）。
+                // 只记变化行 + 每 5 秒心跳，450 次采样不会刷成 450 行。
                 let run = generation
                 sessionStatusTimer?.cancel()
                 let timer = DispatchSource.makeTimerSource(queue: .main)
-                timer.schedule(deadline: .now(), repeating: 1)
+                timer.schedule(deadline: .now(), repeating: .milliseconds(100), leeway: .milliseconds(25))
                 var tick = 0
+                var lastSnapshot = "（初始）"
+                var changes = 0
                 timer.setEventHandler { [weak self] in
                     guard let self, self.active, self.generation == run else {
                         timer.cancel()
                         return
                     }
                     tick += 1
-                    DirectAccessoryTransport.logCarKitSessionStatus("门铃后第 \(tick) 秒") { [weak self] message in
-                        DispatchQueue.main.async { self?.onLog?(message) }
-                    }
-                    if tick >= 45 {
+                    guard let snapshot = DirectAccessoryTransport.carKitCurrentSessionSnapshot() else {
+                        self.onLog?("CarKit 会话状态 · CARSessionStatus 结构性不可用（第 \(tick) 次采样起停止轮询）")
                         timer.cancel()
                         if self.sessionStatusTimer === timer { self.sessionStatusTimer = nil }
+                        return
+                    }
+                    if snapshot != lastSnapshot {
+                        changes += 1
+                        self.onLog?(String(format: "CarKit 会话状态 · 门铃后 %.1f 秒：%@ → %@（变化 #%d）",
+                                           Double(tick) / 10, lastSnapshot, snapshot, changes))
+                        lastSnapshot = snapshot
+                    } else if tick % 50 == 0 {
+                        self.onLog?(String(format: "CarKit 会话状态 · 门铃后 %.1f 秒：持续 %@（第 %d 次采样）",
+                                           Double(tick) / 10, snapshot, tick))
+                    }
+                    if tick >= 450 {
+                        timer.cancel()
+                        if self.sessionStatusTimer === timer { self.sessionStatusTimer = nil }
+                        self.onLog?("CarKit 会话状态 · 轮询结束：450 次采样，状态变化 \(changes) 次，终态 \(lastSnapshot)")
                     }
                 }
                 sessionStatusTimer = timer
