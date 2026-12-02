@@ -287,7 +287,9 @@ final class SameDeviceProbe {
             authenticated = true; stage("iOS 已接受配件认证")
             // iAP2 层认证刚通过：此刻 CoreAccessories 的连接级认证状态是最关键的证据，
             // 也是自证实验（把连接标成已认证）的最佳时机。
-            transport.dumpConnectionState("iAP2 认证通过后")
+            // 热路径不再跑 dumpConnectionState：12-02 三份日志证明它是纯竞态风险（同配置
+            // 一份跑通两份崩，崩点都在 dump 序列中途被并发释放），而签名/快照证据已采齐。
+            // 状态证据交给 attemptSelfAuthentication 的返回行与 +5s/+40s 定时快照。
             if experimentAccSelfAuth {
                 cwCrumb("认证·自证实验")
                 transport.attemptSelfAuthentication()
@@ -296,7 +298,6 @@ final class SameDeviceProbe {
                 cwCrumb("认证·连接iAP2_Initialized自填")
                 let accepted = transport.setConnectionProperty("iAP2_Initialized", value: NSNumber(value: true))
                 onLog?("连接属性自填 · iAP2_Initialized=true 调用\(accepted ? "完成" : "未发出")")
-                transport.dumpConnectionState("连接 iAP2_Initialized 自填后")
             }
         case 0x1d00: try send(AccessoryMessages.identification(name: configuration.name, deviceID: configuration.deviceID,
                                                               wifiOnly: experimentWifiOnly))
@@ -304,11 +305,11 @@ final class SameDeviceProbe {
             identified = true; stage("iOS 已接受配件识别，正在等待 CarPlay 可用通知")
             // 日志里端点属性 iAP2_Initialized 一直是 <null>：补一次显式写入，
             // 看 CoreAccessories 接受、拒绝还是忽略——三种结果都是证据。
+            // 写属性后的读回验证（写后端点属性行）保留；完整快照留给定时任务，热路径不跑。
             if experimentEndpointInitSelf {
                 cwCrumb("识别·端点iAP2_Initialized自填")
                 let accepted = transport.setEndpointProperty("iAP2_Initialized", value: NSNumber(value: true))
                 onLog?("端点属性自填 · iAP2_Initialized=true 调用\(accepted ? "完成" : "未发出")")
-                transport.dumpConnectionState("端点 iAP2_Initialized 自填后")
             }
         case 0x1d03:
             let rejected = message.parameters.map { String(format: "%04X:%@", $0.id, $0.value.prefix(32).map { String(format: "%02X", $0) }.joined()) }.joined(separator: ",")
@@ -332,7 +333,6 @@ final class SameDeviceProbe {
             if !transports.isEmpty {
                 onLog?("0x4300 系统生成标识：\(transports.map { "type=\($0.type)/\($0.identifier)" }.joined(separator: "，"))")
             }
-            transport.dumpConnectionState("收到 0x4300 后")
             if controlConnected || (!expectsLocalControl && requested) {
                 onLog?("0x4300：已有控制连接或已请求过会话，跳过重复 0x4301（控制连接=\(controlConnected)）")
                 return
