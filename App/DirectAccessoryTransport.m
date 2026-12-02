@@ -15,6 +15,7 @@
 #import <sys/types.h>
 #import <sys/ucontext.h>
 #import <unistd.h>
+#include <stdatomic.h>
 
 // Not in the public iOS SDK headers, but exported by libsystem_kernel. The iOS SDK
 // ships no <libproc.h>, so the proc_* entry points this file uses are declared here
@@ -1004,10 +1005,54 @@ static NSString *CWPointerDescribe(id value) {
     @try { return [NSString stringWithFormat:@"%@ %p", NSStringFromClass([value class]), (void *)raw]; }
     @catch (NSException *exception) { return @"不可描述对象"; }
 }
+// 只对“确定是真对象”的值用：getter 返回、我们自己的 status/client。回调参数不用它
+// （那边维持指针分类的硬纪律）。
+static NSString *CWDescribeValue(id value) {
+    uintptr_t raw = (uintptr_t)value;
+    if (raw == 0) return @"nil";
+    if (raw < 0x10000 || (raw & 0x3) != 0) return [NSString stringWithFormat:@"非对象值 0x%lx", (unsigned long)raw];
+    @try {
+        if ([value isKindOfClass:NSString.class]) {
+            NSString *text = value;
+            return [NSString stringWithFormat:@"\"%@\"", text.length > 80
+                ? [[text substringToIndex:80] stringByAppendingString:@"…"] : text];
+        }
+        if ([value isKindOfClass:NSData.class])
+            return [NSString stringWithFormat:@"NSData %lu 字节", (unsigned long)[(NSData *)value length]];
+        if ([value isKindOfClass:NSError.class]) {
+            NSError *error = value;
+            return [NSString stringWithFormat:@"NSError domain=%@ code=%ld desc=%@",
+                error.domain, (long)error.code, error.localizedDescription];
+        }
+        return CWPointerDescribe(value);
+    } @catch (NSException *exception) { return @"不可描述对象"; }
+}
+static BOOL CWReadNumericProperty(id target, NSString *getter, long long *out) {
+    SEL sel = NSSelectorFromString(getter);
+    if (![target respondsToSelector:sel]) return NO;
+    NSMethodSignature *sig = [target methodSignatureForSelector:sel];
+    if (sig.numberOfArguments != 2) return NO;
+    const char *returnType = [sig methodReturnType];
+    if (!returnType) return NO;
+    NSInvocation *invocation = [NSInvocation invocationWithMethodSignature:sig];
+    invocation.target = target;
+    invocation.selector = sel;
+    @try { [invocation invoke]; } @catch (NSException *exception) { return NO; }
+    switch (returnType[0]) {
+        case 'q': { long long v; [invocation getReturnValue:&v]; *out = v; break; }
+        case 'Q': { unsigned long long v; [invocation getReturnValue:&v]; *out = (long long)v; break; }
+        case 'i': case 'I': { int v; [invocation getReturnValue:&v]; *out = v; break; }
+        case 'c': case 'C': { char v; [invocation getReturnValue:&v]; *out = v; break; }
+        default: return NO;
+    }
+    return YES;
+}
+static atomic_bool CWCarKitCallbackSeen = false;
 static BOOL CWSetObjectProperty(id target, NSString *setter, id value) {
     SEL sel = NSSelectorFromString(setter);
     if (![target respondsToSelector:sel]) return NO;
-    ((void (*)(id, SEL, id))objc_msgSend)(target, sel, value);
+    @try { ((void (*)(id, SEL, id))objc_msgSend)(target, sel, value); }
+    @catch (NSException *exception) { return NO; }
     return YES;
 }
 static BOOL CWSetNumericProperty(id target, NSString *setter, unsigned long long value) {
@@ -1015,11 +1060,15 @@ static BOOL CWSetNumericProperty(id target, NSString *setter, unsigned long long
     if (![target respondsToSelector:sel]) return NO;
     NSMethodSignature *sig = [target methodSignatureForSelector:sel];
     const char *type = sig.numberOfArguments > 2 ? [sig getArgumentTypeAtIndex:2] : "q";
-    switch (type[0]) {
-        case 'S': case 's': ((void (*)(id, SEL, unsigned short))objc_msgSend)(target, sel, (unsigned short)value); break;
-        case 'I': case 'i': ((void (*)(id, SEL, unsigned int))objc_msgSend)(target, sel, (unsigned int)value); break;
-        default: ((void (*)(id, SEL, unsigned long long))objc_msgSend)(target, sel, value); break;
-    }
+    if (!type) return NO;
+    @try {
+        switch (type[0]) {
+            case 'c': case 'B': ((void (*)(id, SEL, char))objc_msgSend)(target, sel, (char)(value != 0)); break;
+            case 'S': case 's': ((void (*)(id, SEL, unsigned short))objc_msgSend)(target, sel, (unsigned short)value); break;
+            case 'I': case 'i': ((void (*)(id, SEL, unsigned int))objc_msgSend)(target, sel, (unsigned int)value); break;
+            default: ((void (*)(id, SEL, unsigned long long))objc_msgSend)(target, sel, value); break;
+        }
+    } @catch (NSException *exception) { return NO; }
     return YES;
 }
 static NSData *CWPublicKeyFromBundledLeaf(void) {
@@ -1073,6 +1122,11 @@ static NSData *CWPublicKeyFromBundledLeaf(void) {
             log(@"CarKit 会话请求 · startSessionWithHost:completion: 签名取不到，不调用");
             return;
         }
+        if (sig.numberOfArguments < 4) {
+            log([NSString stringWithFormat:@"CarKit 会话请求 · 签名参数数 %lu 不足 4，拒绝调用",
+                (unsigned long)sig.numberOfArguments]);
+            return;
+        }
         CWCrashBreadcrumb("CarKit·构造host");
         id host = [[hostClass alloc] init];
         CWCrashBreadcrumb("CarKit·host已返回");
@@ -1092,6 +1146,19 @@ static NSData *CWPublicKeyFromBundledLeaf(void) {
         }
         log([NSString stringWithFormat:@"CarKit 会话请求 · host 已构造，填上 %@（%lu 字节公钥）",
             filled, (unsigned long)publicKey.length]);
+        // 回读：setter 静默丢弃非法值时，只有 getter 能证明 host 真的带着这些值。
+        NSMutableString *readback = [NSMutableString string];
+        for (NSString *getter in @[@"displayName", @"deviceIdentifier", @"sourceVersion", @"publicKey"]) {
+            SEL getSel = NSSelectorFromString(getter);
+            if (![host respondsToSelector:getSel]) continue;
+            @try {
+                id value = ((id (*)(id, SEL))objc_msgSend)(host, getSel);
+                [readback appendFormat:@"%@=%@ ", getter, CWDescribeValue(value)];
+            } @catch (NSException *exception) { [readback appendFormat:@"%@=异常 ", getter]; }
+        }
+        long long portReadback = -1;
+        if (CWReadNumericProperty(host, @"port", &portReadback)) [readback appendFormat:@"port=%lld ", portReadback];
+        log([NSString stringWithFormat:@"CarKit 会话请求 · host 回读：%@", readback.length ? readback : @"（所有 getter 不可用）"]);
         CWCrashBreadcrumb("CarKit·构造client");
         id client = [[clientClass alloc] init];
         CWCrashBreadcrumb("CarKit·client已返回");
@@ -1100,21 +1167,83 @@ static NSData *CWPublicKeyFromBundledLeaf(void) {
             @try {
                 id connection = ((id (*)(id, SEL))objc_msgSend)(client, NSSelectorFromString(@"serviceConnection"));
                 log([NSString stringWithFormat:@"CarKit 会话请求 · serviceConnection = %@", CWPointerDescribe(connection)]);
+                // 这个 NSXPCConnection 连着 carkitd：serviceName 就是守护进程注册的
+                // 真实 Mach 服务名——之前 XPC 探测“连接无效”很可能就是名字猜错。
+                if ([connection respondsToSelector:NSSelectorFromString(@"serviceName")]) {
+                    id name = ((id (*)(id, SEL))objc_msgSend)(connection, NSSelectorFromString(@"serviceName"));
+                    log([NSString stringWithFormat:@"CarKit 会话请求 · serviceConnection.serviceName = %@", CWDescribeValue(name)]);
+                }
+                if ([connection respondsToSelector:NSSelectorFromString(@"endpoint")]) {
+                    @try {
+                        id endpoint = ((id (*)(id, SEL))objc_msgSend)(connection, NSSelectorFromString(@"endpoint"));
+                        log([NSString stringWithFormat:@"CarKit 会话请求 · serviceConnection.endpoint = %@", CWDescribeValue(endpoint)]);
+                    } @catch (NSException *exception) { log(@"CarKit 会话请求 · endpoint 读取异常"); }
+                }
             } @catch (NSException *exception) {
                 log([NSString stringWithFormat:@"CarKit 会话请求 · serviceConnection 异常 %@", exception.name]);
             }
         }
+        // 独立可观察的副作用：若系统因此开始广播 _carplay-ctrl，现有控制浏览器
+        // 会记录“发现 N 个 CarPlay 控制服务”（它从监听器就绪起一直在浏览）。
+        SEL advertiseSel = NSSelectorFromString(@"startAdvertisingCarPlayControlForUSB");
+        if ([client respondsToSelector:advertiseSel]) {
+            @try {
+                ((void (*)(id, SEL))objc_msgSend)(client, advertiseSel);
+                log(@"CarKit 控制服务广告 · startAdvertisingCarPlayControlForUSB 已调用（看控制浏览器有没有发现 _carplay-ctrl）");
+            } @catch (NSException *exception) {
+                log([NSString stringWithFormat:@"CarKit 控制服务广告 · 异常 %@", exception.name]);
+            }
+        } else {
+            log(@"CarKit 控制服务广告 · startAdvertisingCarPlayControlForUSB 不可用");
+        }
         // 回调块按“指针两参”声明：绝不向参数发消息（可能是标量），只按值分类，
         // 0x0/0x1 一眼可辨 BOOL，堆指针打类名。这是崩溃纪律的硬边界。
         void (^completion)(id, id) = ^(id first, id second) {
+            atomic_store(&CWCarKitCallbackSeen, true);
             CWCrashBreadcrumb("CarKit·回调已到达");
             log([NSString stringWithFormat:@"CarKit 会话请求回调 · 第1参 %@，第2参 %@",
                 CWPointerDescribe(first), CWPointerDescribe(second)]);
         };
-        CWCrashBreadcrumb("CarKit·invoke");
-        ((void (*)(id, SEL, id, id))objc_msgSend)(client, startSel, host, completion);
-        CWCrashBreadcrumb("CarKit·startSession已返回");
-        log(@"CarKit 会话请求 · startSessionWithHost:completion: 已调用，等回调（CarKit 会话请求回调 行）");
+        atomic_store(&CWCarKitCallbackSeen, false);
+        __block NSInteger pressCount = 0;
+        void (^press)(NSString *) = ^(NSString *variant) {
+            pressCount += 1;
+            @try {
+                CWCrashBreadcrumb([NSString stringWithFormat:@"CarKit·press %@", variant].UTF8String);
+                log([NSString stringWithFormat:@"CarKit 按门铃（第 %ld 次）· 变体：%@", (long)pressCount, variant]);
+                ((void (*)(id, SEL, id, id))objc_msgSend)(client, startSel, host, completion);
+                log(@"CarKit 按门铃 · startSessionWithHost:completion: 已返回");
+            } @catch (NSException *exception) {
+                log([NSString stringWithFormat:@"CarKit 按门铃 · 异常 %@：%@", exception.name, exception.reason]);
+            }
+        };
+        press(@"基线（当前 host 属性）");
+        // 变体 2：模拟器标志。Xcode 的 CarPlay 模拟器走的就是这条；15.6 若只留了
+        // 模拟器入口而不支持本机模式，这个开关可能决定 carkitd 接不接请求。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (atomic_load(&CWCarKitCallbackSeen)) {
+                log(@"CarKit 按门铃 · 基线已有回调，跳过变体 2/3");
+                return;
+            }
+            if (CWSetNumericProperty(host, @"setWiredCarPlaySimulator:", 1))
+                log(@"CarKit 按门铃 · 已置 wiredCarPlaySimulator=YES");
+            else
+                log(@"CarKit 按门铃 · setWiredCarPlaySimulator: 不可用");
+            press(@"模拟器标志（wiredCarPlaySimulator=YES）");
+        });
+        // 变体 3：模拟器标志 + 空 IPv6 地址数组。CARSessionRequestHost 带
+        // wired/wirelessIPv6Addresses 字段，空数组是“本机/未知地址”的安全表示。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (atomic_load(&CWCarKitCallbackSeen)) {
+                log(@"CarKit 按门铃 · 已有回调，跳过变体 3");
+                return;
+            }
+            if (CWSetObjectProperty(host, @"setWirelessIPv6Addresses:", @[]))
+                log(@"CarKit 按门铃 · 已置 wirelessIPv6Addresses=[]");
+            press(@"模拟器+空 IPv6 数组");
+        });
         // 下一轮的证据预置：CarPlayServices 的 CRSSession* 方法清单。
         dlopen("/System/Library/PrivateFrameworks/CarPlayServices.framework/CarPlayServices", RTLD_LAZY);
         for (NSString *className in @[@"CRSSessionService", @"CRSSessionController", @"CRSSessionSpecification"]) {
@@ -1131,6 +1260,45 @@ static NSData *CWPublicKeyFromBundledLeaf(void) {
         }
     } @catch (NSException *exception) {
         log([NSString stringWithFormat:@"CarKit 会话请求 · 异常 %@：%@", exception.name, exception.reason]);
+    }
+}
+// 按门铃后的系统侧回读：CARSessionStatus.currentSession 非 nil = 系统真的开了
+// 一个 CarPlay 会话对象（哪怕还没出画面）；始终 nil = carkitd 没接请求。
++ (void)logCarKitSessionStatus:(NSString *)tag log:(void (^)(NSString *))log {
+    if (!log) return;
+    @try {
+        dlopen("/System/Library/PrivateFrameworks/CarKit.framework/CarKit", RTLD_LAZY);
+        Class cls = NSClassFromString(@"CARSessionStatus");
+        if (!cls) {
+            log([NSString stringWithFormat:@"CarKit 会话状态 · %@：CARSessionStatus 类缺失", tag]);
+            return;
+        }
+        id status = [[cls alloc] init];
+        if (!status) {
+            log([NSString stringWithFormat:@"CarKit 会话状态 · %@：init 返回 nil", tag]);
+            return;
+        }
+        SEL currentSel = NSSelectorFromString(@"currentSession");
+        if (![status respondsToSelector:currentSel]) {
+            log([NSString stringWithFormat:@"CarKit 会话状态 · %@：currentSession 不可用", tag]);
+            return;
+        }
+        id session = ((id (*)(id, SEL))objc_msgSend)(status, currentSel);
+        log([NSString stringWithFormat:@"CarKit 会话状态 · %@：currentSession = %@", tag, CWDescribeValue(session)]);
+        if (!session) return;
+        NSMutableString *detail = [NSMutableString string];
+        for (NSString *getter in @[@"configuration", @"sessionConfiguration", @"sourceVersion", @"identifier"]) {
+            SEL sel = NSSelectorFromString(getter);
+            if (![session respondsToSelector:sel]) continue;
+            @try {
+                id value = ((id (*)(id, SEL))objc_msgSend)(session, sel);
+                [detail appendFormat:@"%@=%@ ", getter, CWDescribeValue(value)];
+            } @catch (NSException *exception) { [detail appendFormat:@"%@=异常 ", getter]; }
+        }
+        if (detail.length > 0)
+            log([NSString stringWithFormat:@"CarKit 会话状态详情 · %@：%@", tag, detail]);
+    } @catch (NSException *exception) {
+        log([NSString stringWithFormat:@"CarKit 会话状态 · %@：异常 %@", tag, exception.name]);
     }
 }
 - (void)reportDiag:(NSString *)text {

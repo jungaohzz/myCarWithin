@@ -465,6 +465,16 @@ final class SameDeviceProbe {
                         self?.onLog?(message)
                     }
                 }
+                // 按门铃后的系统侧回读：会话对象出现与否是“门开没开”的直接证据。
+                let run = generation
+                for (delay, tag) in [(3.0, "按门铃后 3 秒"), (10.0, "按门铃后 10 秒"), (22.0, "按门铃后 22 秒")] {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                        guard let self, self.active, self.generation == run else { return }
+                        DirectAccessoryTransport.logCarKitSessionStatus(tag) { [weak self] message in
+                            DispatchQueue.main.async { self?.onLog?(message) }
+                        }
+                    }
+                }
             }
             if !requested {
                 // 0x4301 被系统受理后属性表是否变化，是“谁消费了启动请求”的直接证据。
