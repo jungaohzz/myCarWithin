@@ -462,6 +462,10 @@ final class SameDeviceProbe {
             if experimentCarKitRequest && !carKitRequestTried {
                 carKitRequestTried = true
                 onLog?("CarKit 会话请求 · 0x4300 到达后改走系统自身发起路径（CARSessionRequestClient.startSessionWithHost）")
+                // 守护进程持有什么 entitlement，暗示它可能对客户端要求什么。
+                DirectAccessoryTransport.logDaemonEntitlements { [weak self] message in
+                    DispatchQueue.main.async { self?.onLog?(message) }
+                }
                 DirectAccessoryTransport.attemptCarKitSessionRequest(
                     withDisplayName: configuration.name, deviceID: configuration.deviceID,
                     port: UInt(configuration.port)) { [weak self] message in

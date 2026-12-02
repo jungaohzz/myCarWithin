@@ -947,8 +947,9 @@ static NSArray<NSString *> *CWRealMachServiceNames(NSMutableString *originOut) {
                 }
             }
         }
-        if (found.length > 0) [originOut appendFormat:@"%@：%@；", source.lastPathComponent, found];
-        else [originOut appendFormat:@"%@：无 MachServices 键；", source.lastPathComponent];
+        NSString *keys = [[plist allKeys] componentsJoinedByString:@","];
+        if (found.length > 0) [originOut appendFormat:@"%@：%@（键 %@）；", source.lastPathComponent, found, keys];
+        else [originOut appendFormat:@"%@：无 MachServices 键（键 %@）；", source.lastPathComponent, keys];
     };
     NSArray<NSString *> *fixedPaths = @[
         @"/System/Library/LaunchDaemons",
@@ -989,9 +990,115 @@ static NSArray<NSString *> *CWRealMachServiceNames(NSMutableString *originOut) {
         log([NSString stringWithFormat:@"真实 Mach 服务（%@）· plist 一个服务名都没读到（被拒或不存在）：%@", tag, origin]);
         return;
     }
+    NSString *originText = origin.length > 1500 ? [origin substringToIndex:1500] : origin;
     log([NSString stringWithFormat:@"真实 Mach 服务（%@）· %lu 个：%@ 来源：%@", tag,
-        (unsigned long)names.count, [names componentsJoinedByString:@"，"], origin]);
+        (unsigned long)names.count, [names componentsJoinedByString:@"，"], originText]);
     for (NSString *name in names) [DirectAccessoryTransport xpcProbe:name log:log];
+}
+
+// ---- 方法/属性表面 + 守护进程 entitlements ----
+// 方法名只能说明“能调什么”；属性 attributes（如 T@"NSData"）才说明“该传什么类型”。
+// setPublicKey: 传错类型会被静默吞掉——上一次按铃没回调，这也可能是一个原因。
+static NSString *CWPropertyAttributes(Class cls, NSString *name) {
+    unsigned int count = 0;
+    objc_property_t *list = class_copyPropertyList(cls, &count);
+    NSString *result = nil;
+    for (unsigned int i = 0; list && i < count; i++) {
+        if ([name isEqualToString:@(property_getName(list[i]))]) {
+            const char *attrs = property_getAttributes(list[i]);
+            result = attrs ? @(attrs) : nil;
+            break;
+        }
+    }
+    if (list) free(list);
+    return result;
+}
+static SecKeyRef CWPublicKeyRefFromBundledLeaf(void) {
+    NSString *path = [[NSBundle mainBundle] pathForResource:@"leaf" ofType:@"cer"];
+    if (!path) return NULL;
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    if (!data) return NULL;
+    SecCertificateRef cert = SecCertificateCreateWithData(NULL, (__bridge CFDataRef)data);
+    if (!cert) return NULL;
+    SecKeyRef key = SecCertificateCopyKey(cert);
+    CFRelease(cert);
+    return key;
+}
+static NSString *CWClassSurface(Class cls) {
+    if (!cls) return @"类缺失";
+    NSMutableArray<NSString *> *methods = [NSMutableArray array];
+    unsigned int methodCount = 0;
+    Method *methodList = class_copyMethodList(cls, &methodCount);
+    for (unsigned int i = 0; methodList && i < methodCount && i < 120; i++)
+        [methods addObject:NSStringFromSelector(method_getName(methodList[i]))];
+    if (methodList) free(methodList);
+    NSMutableArray<NSString *> *properties = [NSMutableArray array];
+    unsigned int propertyCount = 0;
+    objc_property_t *propertyList = class_copyPropertyList(cls, &propertyCount);
+    for (unsigned int i = 0; propertyList && i < propertyCount && i < 60; i++)
+        [properties addObject:[NSString stringWithFormat:@"%s（%s）",
+            property_getName(propertyList[i]), property_getAttributes(propertyList[i])]];
+    if (propertyList) free(propertyList);
+    return [NSString stringWithFormat:@"方法 %lu 个：%@｜属性 %lu 个：%@",
+        (unsigned long)methods.count, [methods componentsJoinedByString:@" "],
+        (unsigned long)properties.count, [properties componentsJoinedByString:@"；"]];
+}
++ (void)logDaemonEntitlements:(void (^)(NSString *))log {
+    if (!log) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *security = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY);
+        typedef OSStatus (*CWStaticCodeCreateFn)(CFURLRef, uint32_t, void **);
+        typedef OSStatus (*CWSigningInfoFn)(void *, uint32_t, CFDictionaryRef *);
+        CWStaticCodeCreateFn create = security ? (CWStaticCodeCreateFn)dlsym(security, "SecStaticCodeCreateWithPath") : NULL;
+        CWSigningInfoFn copyInfo = security ? (CWSigningInfoFn)dlsym(security, "SecCodeCopySigningInformation") : NULL;
+        if (!create || !copyInfo) {
+            log(@"守护进程 entitlement · SecCode 符号不可用（无法读守护进程签名）");
+            return;
+        }
+        NSArray<NSString *> *paths = @[
+            @"/usr/libexec/carkitd",
+            @"/System/Library/PrivateFrameworks/CarKit.framework/Support/carkitd",
+            @"/System/Library/PrivateFrameworks/CoreAccessories.framework/Support/accessoryd",
+            @"/System/Library/PrivateFrameworks/CoreAccessories.framework/XPCServices/ACCCarPlayService.xpc/ACCCarPlayService",
+        ];
+        for (NSString *path in paths) {
+            if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
+                log([NSString stringWithFormat:@"守护进程 entitlement · %@：文件不存在", path.lastPathComponent]);
+                continue;
+            }
+            void *code = NULL;
+            OSStatus status = create((__bridge CFURLRef)[NSURL fileURLWithPath:path], 0, &code);
+            if (status != 0 || !code) {
+                log([NSString stringWithFormat:@"守护进程 entitlement · %@：SecStaticCode 失败 %d", path.lastPathComponent, (int)status]);
+                continue;
+            }
+            CFDictionaryRef info = NULL;
+            status = copyInfo(code, 2 /* kSecCSSigningInformation */, &info);
+            if (status != 0 || !info) {
+                log([NSString stringWithFormat:@"守护进程 entitlement · %@：签名信息失败 %d", path.lastPathComponent, (int)status]);
+                CFRelease(code);
+                continue;
+            }
+            NSDictionary *dict = (__bridge_transfer NSDictionary *)info;
+            NSMutableString *summary = [NSMutableString string];
+            for (id key in dict) {
+                id value = dict[key];
+                if (![value isKindOfClass:NSDictionary.class]) continue;
+                NSArray *innerKeys = [(NSDictionary *)value allKeys];
+                NSMutableString *joined = [NSMutableString string];
+                for (id inner in innerKeys) {
+                    if (joined.length > 0) [joined appendString:@" "];
+                    [joined appendFormat:@"%@", inner];
+                    if (joined.length > 600) break;
+                }
+                [summary appendFormat:@"%@@[%@] ", key, joined];
+            }
+            log([NSString stringWithFormat:@"守护进程 entitlement · %@：%@",
+                path.lastPathComponent, summary.length > 0 ? summary : @"签名信息里没有字典值（可能无 entitlements）"]);
+            CFRelease(code);
+        }
+    });
 }
 
 // ---- CarKit 私有 API 会话请求 ----
@@ -1128,6 +1235,15 @@ static NSData *CWPublicKeyFromBundledLeaf(void) {
                 (unsigned long)sig.numberOfArguments]);
             return;
         }
+        // 完整方法+属性表面：属性 attributes 里的类型编码是“该传什么”的唯一直接证据。
+        for (NSString *className in @[@"CARSessionRequestClient", @"CARSessionRequestHost",
+                                      @"CARSessionRequestAgent", @"CARSessionStatus"]) {
+            Class cls = NSClassFromString(className);
+            if (!cls) continue;
+            NSString *surface = CWClassSurface(cls);
+            if (surface.length > 900) surface = [[surface substringToIndex:900] stringByAppendingString:@"…"];
+            log([NSString stringWithFormat:@"CarKit 接口表面 · %@：%@", className, surface]);
+        }
         CWCrashBreadcrumb("CarKit·构造host");
         id host = [[hostClass alloc] init];
         CWCrashBreadcrumb("CarKit·host已返回");
@@ -1139,12 +1255,29 @@ static NSData *CWPublicKeyFromBundledLeaf(void) {
             if (CWSetObjectProperty(host, pair[0], pair[1])) [filled appendFormat:@"%@ ", pair[0]];
         }
         if (CWSetNumericProperty(host, @"setPort:", (unsigned long long)port)) [filled appendString:@"setPort: "];
-        NSData *publicKey = CWPublicKeyFromBundledLeaf();
-        if (publicKey) {
-            if (CWSetObjectProperty(host, @"setPublicKey:", publicKey)) [filled appendString:@"setPublicKey: "];
+        // publicKey 传错类型会被静默吞掉；按属性 attributes 决定传 NSData 还是 SecKeyRef。
+        NSString *keyAttrs = CWPropertyAttributes(hostClass, @"publicKey");
+        NSData *publicKey = nil;
+        NSString *publicKeyNote = nil;
+        if (keyAttrs && [keyAttrs containsString:@"SecKey"]) {
+            SecKeyRef key = CWPublicKeyRefFromBundledLeaf();
+            if (key) {
+                BOOL ok = CWSetObjectProperty(host, @"setPublicKey:", (__bridge id)key);
+                CFRelease(key);
+                publicKeyNote = ok ? @"setPublicKey(SecKey) " : @"setPublicKey(SecKey)被拒 ";
+            } else {
+                publicKeyNote = @"publicKey(SecKey)提取失败 ";
+            }
         } else {
-            [filled appendString:@"publicKey提取失败 "];
+            publicKey = CWPublicKeyFromBundledLeaf();
+            if (publicKey) {
+                publicKeyNote = CWSetObjectProperty(host, @"setPublicKey:", publicKey) ? @"setPublicKey(NSData) " : @"setPublicKey(NSData)被拒 ";
+            } else {
+                publicKeyNote = @"publicKey提取失败 ";
+            }
         }
+        [filled appendString:publicKeyNote];
+        if (keyAttrs) [filled appendFormat:@"[publicKey 类型 %@] ", keyAttrs.length > 40 ? [keyAttrs substringToIndex:40] : keyAttrs];
         log([NSString stringWithFormat:@"CarKit 会话请求 · host 已构造，填上 %@（%lu 字节公钥）",
             filled, (unsigned long)publicKey.length]);
         // 回读：setter 静默丢弃非法值时，只有 getter 能证明 host 真的带着这些值。
@@ -1168,6 +1301,22 @@ static NSData *CWPublicKeyFromBundledLeaf(void) {
             @try {
                 id connection = ((id (*)(id, SEL))objc_msgSend)(client, NSSelectorFromString(@"serviceConnection"));
                 log([NSString stringWithFormat:@"CarKit 会话请求 · serviceConnection = %@", CWPointerDescribe(connection)]);
+                // 监听失效/中断：carkitd 若因客户端资格拒绝连接，XPC 会立刻 invalidate。
+                // 这个事件此前完全看不到——按铃失败到底是“没发出去”还是“被拒了”。
+                if ([connection respondsToSelector:NSSelectorFromString(@"setInvalidationHandler:")]) {
+                    void (^handler)(void) = ^{
+                        log(@"CarKit 连接事件 · serviceConnection 已失效（carkitd 拒绝连接或关闭了对端）");
+                    };
+                    ((void (*)(id, SEL, id))objc_msgSend)(connection, NSSelectorFromString(@"setInvalidationHandler:"), handler);
+                    log(@"CarKit 连接事件 · 已安装失效监听");
+                }
+                if ([connection respondsToSelector:NSSelectorFromString(@"setInterruptionHandler:")]) {
+                    void (^handler)(void) = ^{
+                        log(@"CarKit 连接事件 · serviceConnection 中断（对端异常退出？）");
+                    };
+                    ((void (*)(id, SEL, id))objc_msgSend)(connection, NSSelectorFromString(@"setInterruptionHandler:"), handler);
+                    log(@"CarKit 连接事件 · 已安装中断监听");
+                }
                 // 这个 NSXPCConnection 连着 carkitd：serviceName 就是守护进程注册的
                 // 真实 Mach 服务名——之前 XPC 探测“连接无效”很可能就是名字猜错。
                 if ([connection respondsToSelector:NSSelectorFromString(@"serviceName")]) {
@@ -1244,6 +1393,66 @@ static NSData *CWPublicKeyFromBundledLeaf(void) {
             if (CWSetObjectProperty(host, @"setWirelessIPv6Addresses:", @[]))
                 log(@"CarKit 按门铃 · 已置 wirelessIPv6Addresses=[]");
             press(@"模拟器+空 IPv6 数组");
+        });
+        // 变体 4：全新 client+host，本机回环 IPv6（::1）与 WiFi UUID。
+        // 真实发送端主机会带连接地址；空数组可能被视为“无地址”而拒绝。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(18 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (atomic_load(&CWCarKitCallbackSeen)) {
+                log(@"CarKit 按门铃 · 已有回调，跳过变体 4/5");
+                return;
+            }
+            id client2 = [[clientClass alloc] init];
+            id host2 = [[hostClass alloc] init];
+            NSMutableString *filled2 = [NSMutableString string];
+            if (CWSetObjectProperty(host2, @"setDisplayName:", displayName ?: @"CarWithin")) [filled2 appendString:@"displayName "];
+            if (CWSetObjectProperty(host2, @"setDeviceIdentifier:", deviceID ?: @"")) [filled2 appendString:@"deviceIdentifier "];
+            if (CWSetNumericProperty(host2, @"setPort:", (unsigned long long)port)) [filled2 appendString:@"port "];
+            NSData *key2 = CWPublicKeyFromBundledLeaf();
+            if (key2 && CWSetObjectProperty(host2, @"setPublicKey:", key2)) [filled2 appendString:@"publicKey "];
+            if (CWSetObjectProperty(host2, @"setWiredIPv6Addresses:", @[@"::1"])) [filled2 appendString:@"wiredIPv6=::1 "];
+            if (CWSetObjectProperty(host2, @"setWirelessIPv6Addresses:", @[@"::1"])) [filled2 appendString:@"wirelessIPv6=::1 "];
+            // UUID 类型未知时盲传可能让 carkitd 解码崩溃：先看属性 attributes 再决定。
+            NSString *uuidAttrs = CWPropertyAttributes(hostClass, @"carplayWiFiUUID");
+            NSUUID *uuid = [NSUUID UUID];
+            id uuidValue = nil;
+            if ([uuidAttrs containsString:@"NSUUID"]) uuidValue = uuid;
+            else if ([uuidAttrs containsString:@"NSString"]) uuidValue = uuid.UUIDString.lowercaseString;
+            if (uuidValue && CWSetObjectProperty(host2, @"setCarplayWiFiUUID:", uuidValue))
+                [filled2 appendString:@"carplayWiFiUUID "];
+            else
+                [filled2 appendString:@"carplayWiFiUUID(类型不适配或缺失，跳过) "];
+            log([NSString stringWithFormat:@"CarKit 按门铃 · 变体 4 新 host 填上 %@", filled2]);
+            pressCount += 1;
+            @try {
+                CWCrashBreadcrumb("CarKit·press 变体4");
+                log([NSString stringWithFormat:@"CarKit 按门铃（第 %ld 次）· 变体：新 client+host，::1 回环地址+WiFi UUID", (long)pressCount]);
+                ((void (*)(id, SEL, id, id))objc_msgSend)(client2, startSel, host2, completion);
+                log(@"CarKit 按门铃 · 变体 4 startSessionWithHost:completion: 已返回");
+            } @catch (NSException *exception) {
+                log([NSString stringWithFormat:@"CarKit 按门铃 · 变体 4 异常 %@", exception.name]);
+            }
+        });
+        // 变体 5：给 WiFi UUID 开控制服务广告——正常流程里设备先“可被发现”，
+        // 会话请求才有人受理。从没试过带 UUID 的广告入口。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(24 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (atomic_load(&CWCarKitCallbackSeen)) {
+                log(@"CarKit 按门铃 · 已有回调，跳过变体 5");
+                return;
+            }
+            SEL advertiseUUID = NSSelectorFromString(@"startAdvertisingCarPlayControlForWiFiUUID:");
+            if (![client respondsToSelector:advertiseUUID]) {
+                log(@"CarKit 控制服务广告 · startAdvertisingCarPlayControlForWiFiUUID: 不可用");
+                return;
+            }
+            NSString *uuid = [[NSUUID UUID] UUIDString].lowercaseString;
+            @try {
+                ((void (*)(id, SEL, id))objc_msgSend)(client, advertiseUUID, uuid);
+                log([NSString stringWithFormat:@"CarKit 控制服务广告 · 已用 WiFi UUID %@ 开始广告（看控制浏览器是否发现服务）", uuid]);
+            } @catch (NSException *exception) {
+                log([NSString stringWithFormat:@"CarKit 控制服务广告 · WiFi UUID 变体异常 %@", exception.name]);
+            }
         });
         // 下一轮的证据预置：CarPlayServices 的 CRSSession* 方法清单。
         dlopen("/System/Library/PrivateFrameworks/CarPlayServices.framework/CarPlayServices", RTLD_LAZY);

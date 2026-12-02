@@ -70,6 +70,10 @@ void CWCrashBreadcrumb(const char *crumb);
 /// structurally unavailable on this OS (permanently — caller should stop polling).
 /// A fresh instance per call reads the state as of the call, not a stale observer.
 + (nullable NSString *)carKitCurrentSessionSnapshot;
+/// Reads the code-signing entitlements of carkitd/accessoryd/ACCCarPlayService via
+/// SecStaticCode, once per process. What the daemons hold hints at what client
+/// requirements they may enforce.
++ (void)logDaemonEntitlements:(void (^)(NSString *message))log;
 /// Kernel process list via libproc. The ps/launchctl binaries are absent on iOS,
 /// so this is the only way to see whether iapd/carplay-like processes run at all.
 + (NSString *)processListSummary;
