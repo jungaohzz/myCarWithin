@@ -922,18 +922,18 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         default: transport = 2
         }
         let loopback = localLoopbackControl.selectedSegmentIndex == 1
-        defaults.set(transport, forKey: "localTransportType")
-        defaults.set(localWifiOnlySwitch.isOn, forKey: "localWifiOnlyIdent")
-        defaults.set(localSkipWifiSwitch.isOn, forKey: "localSkipWifi")
-        defaults.set(localMatch4300Switch.isOn, forKey: "localMatch4300Ident2")
-        defaults.set(localAccSelfAuthSwitch.isOn, forKey: "localAccSelfAuth")
-        defaults.set(localEndpointInitSwitch.isOn, forKey: "localEndpointInitSelf")
-        defaults.set(localPropertyHandlersSwitch.isOn, forKey: "localPropertyHandlers")
-        defaults.set(localExplicitPublishSwitch.isOn, forKey: "localExplicitPublish")
-        defaults.set(localStopSessionSwitch.isOn, forKey: "localStopSessionProbe2")
-        defaults.set(localSweepTypesSwitch.isOn, forKey: "localSweepTypes")
-        defaults.set(localConnInitSwitch.isOn, forKey: "localConnInitSelf")
-        defaults.set(loopback, forKey: "localLoopbackSession")
+        defaults.set(transport, forKey: "localTransportType3")
+        defaults.set(localWifiOnlySwitch.isOn, forKey: "localWifiOnlyIdent3")
+        defaults.set(localSkipWifiSwitch.isOn, forKey: "localSkipWifi3")
+        defaults.set(localMatch4300Switch.isOn, forKey: "localMatch4300Ident3")
+        defaults.set(localAccSelfAuthSwitch.isOn, forKey: "localAccSelfAuth3")
+        defaults.set(localEndpointInitSwitch.isOn, forKey: "localEndpointInitSelf3")
+        defaults.set(localPropertyHandlersSwitch.isOn, forKey: "localPropertyHandlers3")
+        defaults.set(localExplicitPublishSwitch.isOn, forKey: "localExplicitPublish3")
+        defaults.set(localStopSessionSwitch.isOn, forKey: "localStopSessionProbe3")
+        defaults.set(localSweepTypesSwitch.isOn, forKey: "localSweepTypes3")
+        defaults.set(localConnInitSwitch.isOn, forKey: "localConnInitSelf3")
+        defaults.set(loopback, forKey: "localLoopbackSession3")
         log("本机 CarPlay 实验设置：传输类型 \(transport)，0x1D01 仅 Wi-Fi 声明=\(localWifiOnlySwitch.isOn ? "是" : "否")，0x4301 跳过 Wi-Fi 凭据=\(localSkipWifiSwitch.isOn ? "是" : "否")，0x4301 目标=127.0.0.1=\(loopback ? "是" : "否")，0x4301 标识回填 0x4300=\(localMatch4300Switch.isOn ? "是" : "否")，ACC 自证=\(localAccSelfAuthSwitch.isOn ? "开" : "关")，端点 iAP2_Initialized 自填=\(localEndpointInitSwitch.isOn ? "开" : "关")，属性回调注册=\(localPropertyHandlersSwitch.isOn ? "开" : "关")，显式发布连接=\(localExplicitPublishSwitch.isOn ? "是" : "否")，0x4302 探测=\(localStopSessionSwitch.isOn ? "开" : "关")，连接类型扫描=\(localSweepTypesSwitch.isOn ? "开" : "关")，连接 iAP2_Initialized 自填=\(localConnInitSwitch.isOn ? "开" : "关")；下一次启动本机 CarPlay 生效")
     }
     @objc private func appearanceChanged() {
@@ -1734,7 +1734,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                     diagnostics.advanceRound(roundID)
                 }
                 diagnostics.browseCarPlayServices(seconds: 25) { diagnostics.advanceRound(roundID) }
-                let loopback = UserDefaults.standard.bool(forKey: "localLoopbackSession")
+                let loopback = UserDefaults.standard.object(forKey: "localLoopbackSession3") as? Bool ?? false
                 diagnostics.captureNetwork(interface: loopback ? "lo0" : "en0", seconds: 70) {
                     diagnostics.advanceRound(roundID)
                 }
@@ -2251,34 +2251,34 @@ extension ReceiverViewController {
         pictureInPictureTiming.addTarget(self, action: #selector(pictureInPictureTimingChanged), for: .valueChanged)
         keepAliveSwitch.isOn = defaults.object(forKey: "backgroundKeepAlive") as? Bool ?? true
         keepAliveSwitch.addTarget(self, action: #selector(keepAliveChanged), for: .valueChanged)
-        switch defaults.object(forKey: "localTransportType") as? Int ?? 2 {
+        switch defaults.object(forKey: "localTransportType3") as? Int ?? 2 {
         case 1: localTransportControl.selectedSegmentIndex = 1
         case 3: localTransportControl.selectedSegmentIndex = 2
         case 8: localTransportControl.selectedSegmentIndex = 3
         default: localTransportControl.selectedSegmentIndex = 0
         }
         localTransportControl.addTarget(self, action: #selector(localExperimentChanged), for: .valueChanged)
-        localWifiOnlySwitch.isOn = defaults.bool(forKey: "localWifiOnlyIdent")
+        localWifiOnlySwitch.isOn = defaults.object(forKey: "localWifiOnlyIdent3") as? Bool ?? false
         localWifiOnlySwitch.addTarget(self, action: #selector(localExperimentChanged), for: .valueChanged)
-        localSkipWifiSwitch.isOn = defaults.bool(forKey: "localSkipWifi")
+        localSkipWifiSwitch.isOn = defaults.object(forKey: "localSkipWifi3") as? Bool ?? false
         localSkipWifiSwitch.addTarget(self, action: #selector(localExperimentChanged), for: .valueChanged)
-        localMatch4300Switch.isOn = defaults.object(forKey: "localMatch4300Ident2") as? Bool ?? true
+        localMatch4300Switch.isOn = defaults.object(forKey: "localMatch4300Ident3") as? Bool ?? true
         localMatch4300Switch.addTarget(self, action: #selector(localExperimentChanged), for: .valueChanged)
-        localAccSelfAuthSwitch.isOn = defaults.object(forKey: "localAccSelfAuth") as? Bool ?? true
+        localAccSelfAuthSwitch.isOn = defaults.object(forKey: "localAccSelfAuth3") as? Bool ?? true
         localAccSelfAuthSwitch.addTarget(self, action: #selector(localExperimentChanged), for: .valueChanged)
-        localEndpointInitSwitch.isOn = defaults.object(forKey: "localEndpointInitSelf") as? Bool ?? true
+        localEndpointInitSwitch.isOn = defaults.object(forKey: "localEndpointInitSelf3") as? Bool ?? true
         localEndpointInitSwitch.addTarget(self, action: #selector(localExperimentChanged), for: .valueChanged)
-        localPropertyHandlersSwitch.isOn = defaults.object(forKey: "localPropertyHandlers") as? Bool ?? true
+        localPropertyHandlersSwitch.isOn = defaults.object(forKey: "localPropertyHandlers3") as? Bool ?? true
         localPropertyHandlersSwitch.addTarget(self, action: #selector(localExperimentChanged), for: .valueChanged)
-        localExplicitPublishSwitch.isOn = defaults.bool(forKey: "localExplicitPublish")
+        localExplicitPublishSwitch.isOn = defaults.object(forKey: "localExplicitPublish3") as? Bool ?? false
         localExplicitPublishSwitch.addTarget(self, action: #selector(localExperimentChanged), for: .valueChanged)
-        localStopSessionSwitch.isOn = defaults.object(forKey: "localStopSessionProbe2") as? Bool ?? true
+        localStopSessionSwitch.isOn = defaults.object(forKey: "localStopSessionProbe3") as? Bool ?? true
         localStopSessionSwitch.addTarget(self, action: #selector(localExperimentChanged), for: .valueChanged)
-        localSweepTypesSwitch.isOn = defaults.object(forKey: "localSweepTypes") as? Bool ?? true
+        localSweepTypesSwitch.isOn = defaults.object(forKey: "localSweepTypes3") as? Bool ?? true
         localSweepTypesSwitch.addTarget(self, action: #selector(localExperimentChanged), for: .valueChanged)
-        localConnInitSwitch.isOn = defaults.object(forKey: "localConnInitSelf") as? Bool ?? true
+        localConnInitSwitch.isOn = defaults.object(forKey: "localConnInitSelf3") as? Bool ?? true
         localConnInitSwitch.addTarget(self, action: #selector(localExperimentChanged), for: .valueChanged)
-        localLoopbackControl.selectedSegmentIndex = defaults.bool(forKey: "localLoopbackSession") ? 1 : 0
+        localLoopbackControl.selectedSegmentIndex = (defaults.object(forKey: "localLoopbackSession3") as? Bool ?? false) ? 1 : 0
         localLoopbackControl.addTarget(self, action: #selector(localExperimentChanged), for: .valueChanged)
         let savedOutput = defaults.object(forKey: "headUnitOutputV2") as? Int
         let previousOutput = defaults.object(forKey: "headUnitOutput") as? Int

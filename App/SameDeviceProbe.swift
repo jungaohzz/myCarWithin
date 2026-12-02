@@ -63,20 +63,29 @@ final class SameDeviceProbe {
         self.expectsLocalControl = expectsLocalControl
         startedAt = .now()
         let defaults = UserDefaults.standard
-        let rawTransport = defaults.object(forKey: "localTransportType") as? Int ?? 2
+        // 一键重置（v3 键族）：清掉历次实验留下的所有旧值（含用户手动打开、后来被证明
+        // 破坏协议的三个开关：仅 Wi-Fi 声明砍掉 0x1D01 的 USB/蓝牙传输组导致 0x1D03 拒绝，
+        // 跳过 Wi-Fi 凭据、显式发布连接同样偏离已验证的黄金组合）。默认值=12-02 早上
+        // 完整跑通那份日志的配置：自证/自填/回填/0x4302 探测全开，破坏性三开关全关。
+        let legacyKeys = ["localWifiOnlyIdent", "localSkipWifi", "localLoopbackSession",
+                          "localExplicitPublish", "localMatch4300Ident", "localMatch4300Ident2",
+                          "localStopSessionProbe", "localStopSessionProbe2",
+                          "localAccSelfAuth", "localEndpointInitSelf", "localPropertyHandlers",
+                          "localSweepTypes", "localConnInitSelf", "localTransportType"]
+        for key in legacyKeys { defaults.removeObject(forKey: key) }
+        let rawTransport = defaults.object(forKey: "localTransportType3") as? Int ?? 2
         experimentTransportType = [1, 3, 8].contains(rawTransport) ? UInt(rawTransport) : 2
-        experimentWifiOnly = defaults.bool(forKey: "localWifiOnlyIdent")
-        experimentSkipWifi = defaults.bool(forKey: "localSkipWifi")
-        experimentLoopback = defaults.bool(forKey: "localLoopbackSession")
-        // 键名带 2：换新键是为了让默认值=开不受旧键里已存的"关"拖累（用户明确要求默认全开）。
-        experimentMatchIdent = defaults.object(forKey: "localMatch4300Ident2") as? Bool ?? true
-        experimentAccSelfAuth = defaults.object(forKey: "localAccSelfAuth") as? Bool ?? true
-        experimentEndpointInitSelf = defaults.object(forKey: "localEndpointInitSelf") as? Bool ?? true
-        experimentPropertyHandlers = defaults.object(forKey: "localPropertyHandlers") as? Bool ?? true
-        experimentExplicitPublish = defaults.bool(forKey: "localExplicitPublish")
-        experimentStopSession = defaults.object(forKey: "localStopSessionProbe2") as? Bool ?? true
-        experimentSweepTypes = defaults.object(forKey: "localSweepTypes") as? Bool ?? true
-        experimentConnInitSelf = defaults.object(forKey: "localConnInitSelf") as? Bool ?? true
+        experimentWifiOnly = defaults.object(forKey: "localWifiOnlyIdent3") as? Bool ?? false
+        experimentSkipWifi = defaults.object(forKey: "localSkipWifi3") as? Bool ?? false
+        experimentLoopback = defaults.object(forKey: "localLoopbackSession3") as? Bool ?? false
+        experimentMatchIdent = defaults.object(forKey: "localMatch4300Ident3") as? Bool ?? true
+        experimentAccSelfAuth = defaults.object(forKey: "localAccSelfAuth3") as? Bool ?? true
+        experimentEndpointInitSelf = defaults.object(forKey: "localEndpointInitSelf3") as? Bool ?? true
+        experimentPropertyHandlers = defaults.object(forKey: "localPropertyHandlers3") as? Bool ?? true
+        experimentExplicitPublish = defaults.object(forKey: "localExplicitPublish3") as? Bool ?? false
+        experimentStopSession = defaults.object(forKey: "localStopSessionProbe3") as? Bool ?? true
+        experimentSweepTypes = defaults.object(forKey: "localSweepTypes3") as? Bool ?? true
+        experimentConnInitSelf = defaults.object(forKey: "localConnInitSelf3") as? Bool ?? true
         transport.registerPropertyHandlers = experimentPropertyHandlers
         transport.publishExplicitly = experimentExplicitPublish
         effectiveTransportType = experimentTransportType
