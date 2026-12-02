@@ -921,6 +921,218 @@ static NSString *ReadRemoteString(mach_port_t task, uint64_t address, size_t lim
         CWXPCCancel(connection);
     });
 }
+// ---- 真实 Mach 服务名（LaunchDaemon / XPC bundle plist 里 launchd 注册的标签）----
+// 12-02 的 XPC 复探全是对着猜的名字打：carkitd/accessoryd 进程明明在跑，
+// 服务却“连接无效”，说明猜的名字 ≠ launchd 注册名。no-sandbox 下 plist 可读，
+// 直接把注册名读出来，探测才有意义。
+static NSArray<NSString *> *CWRealMachServiceNames(NSMutableString *originOut) {
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    void (^collect)(NSDictionary *, NSString *) = ^(NSDictionary *plist, NSString *source) {
+        if (![plist isKindOfClass:NSDictionary.class]) {
+            [originOut appendFormat:@"%@：不是字典 plist；", source.lastPathComponent];
+            return;
+        }
+        NSMutableString *found = [NSMutableString string];
+        NSDictionary *mach = plist[@"MachServices"];
+        if ([mach isKindOfClass:NSDictionary.class]) {
+            for (NSString *name in mach.allKeys) { [found appendFormat:@"%@ ", name]; [names addObject:name]; }
+        }
+        NSDictionary *services = plist[@"Services"];
+        if ([services isKindOfClass:NSDictionary.class]) {
+            for (NSString *service in services.allKeys) {
+                NSDictionary *entry = services[service];
+                if ([entry isKindOfClass:NSDictionary.class] && [entry[@"MachServices"] isKindOfClass:NSDictionary.class]) {
+                    for (NSString *name in [entry[@"MachServices"] allKeys]) { [found appendFormat:@"%@ ", name]; [names addObject:name]; }
+                }
+            }
+        }
+        if (found.length > 0) [originOut appendFormat:@"%@：%@；", source.lastPathComponent, found];
+        else [originOut appendFormat:@"%@：无 MachServices 键；", source.lastPathComponent];
+    };
+    NSArray<NSString *> *fixedPaths = @[
+        @"/System/Library/LaunchDaemons",
+        @"/System/Library/PrivateFrameworks/CoreAccessories.framework/XPCServices/ACCCarPlayService.xpc/Info.plist",
+    ];
+    for (NSString *path in fixedPaths) {
+        @try {
+            BOOL isDir = NO;
+            if ([[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir] && isDir) {
+                NSArray<NSString *> *files = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:path error:NULL] ?: @[];
+                for (NSString *file in files) {
+                    NSString *lower = file.lowercaseString;
+                    if (![lower containsString:@"car"] && ![lower containsString:@"accessor"] && ![lower containsString:@"iap"]) continue;
+                    collect([NSDictionary dictionaryWithContentsOfFile:[path stringByAppendingPathComponent:file]],
+                            [path stringByAppendingPathComponent:file]);
+                }
+            } else {
+                collect([NSDictionary dictionaryWithContentsOfFile:path], path);
+            }
+        } @catch (NSException *exception) {
+            [originOut appendFormat:@"%@：读取异常 %@；", path.lastPathComponent, exception.name];
+        }
+    }
+    NSOrderedSet *unique = [NSOrderedSet orderedSetWithArray:names];
+    return unique.array;
+}
++ (void)probeRealMachServices:(NSString *)tag log:(void (^)(NSString *))log {
+    if (!log) return;
+    CWCrashBreadcrumb([NSString stringWithFormat:@"探针·真实Mach %@", tag].UTF8String);
+    static NSArray<NSString *> *names = nil;
+    static NSMutableString *origin = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        origin = [NSMutableString string];
+        names = CWRealMachServiceNames(origin);
+    });
+    if (names.count == 0) {
+        log([NSString stringWithFormat:@"真实 Mach 服务（%@）· plist 一个服务名都没读到（被拒或不存在）：%@", tag, origin]);
+        return;
+    }
+    log([NSString stringWithFormat:@"真实 Mach 服务（%@）· %lu 个：%@ 来源：%@", tag,
+        (unsigned long)names.count, [names componentsJoinedByString:@"，"], origin]);
+    for (NSString *name in names) [DirectAccessoryTransport xpcProbe:name log:log];
+}
+
+// ---- CarKit 私有 API 会话请求 ----
+// 15.6 的 CarKit 框架带着完整会话请求层（CARSessionRequestClient/Host/Agent，框架类
+// 枚举已证）。与其等 accessoryd 翻译 0x4301（四通道已证零动作），不如直接调系统自己
+// 的同机 CarPlay 发起路径：构造 CARSessionRequestHost 并 startSessionWithHost:completion:。
+static NSString *CWPointerDescribe(id value) {
+    uintptr_t raw = (uintptr_t)value;
+    if (raw == 0) return @"nil";
+    if (raw < 0x10000 || (raw & 0x3) != 0) return [NSString stringWithFormat:@"非对象值 0x%lx", (unsigned long)raw];
+    @try { return [NSString stringWithFormat:@"%@ %p", NSStringFromClass([value class]), (void *)raw]; }
+    @catch (NSException *exception) { return @"不可描述对象"; }
+}
+static BOOL CWSetObjectProperty(id target, NSString *setter, id value) {
+    SEL sel = NSSelectorFromString(setter);
+    if (![target respondsToSelector:sel]) return NO;
+    ((void (*)(id, SEL, id))objc_msgSend)(target, sel, value);
+    return YES;
+}
+static BOOL CWSetNumericProperty(id target, NSString *setter, unsigned long long value) {
+    SEL sel = NSSelectorFromString(setter);
+    if (![target respondsToSelector:sel]) return NO;
+    NSMethodSignature *sig = [target methodSignatureForSelector:sel];
+    const char *type = sig.numberOfArguments > 2 ? [sig getArgumentTypeAtIndex:2] : "q";
+    switch (type[0]) {
+        case 'S': case 's': ((void (*)(id, SEL, unsigned short))objc_msgSend)(target, sel, (unsigned short)value); break;
+        case 'I': case 'i': ((void (*)(id, SEL, unsigned int))objc_msgSend)(target, sel, (unsigned int)value); break;
+        default: ((void (*)(id, SEL, unsigned long long))objc_msgSend)(target, sel, value); break;
+    }
+    return YES;
+}
+static NSData *CWPublicKeyFromBundledLeaf(void) {
+    NSString *path = [[NSBundle mainBundle] pathForResource:@"leaf" ofType:@"cer"];
+    if (!path) return nil;
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    if (!data) return nil;
+    SecCertificateRef cert = SecCertificateCreateWithData(NULL, (__bridge CFDataRef)data);
+    if (!cert) return nil;
+    NSData *keyData = nil;
+    SecKeyRef key = SecCertificateCopyKey(cert);
+    if (key) {
+        CFDataRef external = SecKeyCopyExternalRepresentation(key, NULL);
+        if (external) { keyData = (__bridge_transfer NSData *)external; }
+        CFRelease(key);
+    }
+    CFRelease(cert);
+    return keyData;
+}
++ (void)attemptCarKitSessionRequestWithDisplayName:(NSString *)displayName
+                                          deviceID:(NSString *)deviceID
+                                              port:(NSUInteger)port
+                                               log:(void (^)(NSString *))log {
+    if (!log) return;
+    CWCrashBreadcrumb("CarKit·实验入口");
+    @try {
+        void *handle = dlopen("/System/Library/PrivateFrameworks/CarKit.framework/CarKit", RTLD_LAZY);
+        if (!handle) {
+            const char *reason = dlerror();
+            log([NSString stringWithFormat:@"CarKit 会话请求 · CarKit dlopen 失败（%s）", reason ? reason : "?"]);
+            return;
+        }
+        Class hostClass = NSClassFromString(@"CARSessionRequestHost");
+        Class clientClass = NSClassFromString(@"CARSessionRequestClient");
+        if (!hostClass || !clientClass) {
+            log([NSString stringWithFormat:@"CarKit 会话请求 · 类缺失（host=%@ client=%@）",
+                hostClass ? @"在" : @"缺", clientClass ? @"在" : @"缺"]);
+            return;
+        }
+        // 调用前先打签名：参数个数/类型是证据，失败也是证据。
+        SEL startSel = NSSelectorFromString(@"startSessionWithHost:completion:");
+        NSMethodSignature *sig = [clientClass instanceMethodSignatureForSelector:startSel];
+        if (sig) {
+            NSMutableString *types = [NSMutableString string];
+            for (NSUInteger index = 0; index < sig.numberOfArguments; index++)
+                [types appendFormat:@"%@ ", [NSString stringWithUTF8String:[sig getArgumentTypeAtIndex:index] ?: "?"]];
+            log([NSString stringWithFormat:@"CarKit 会话请求 · startSessionWithHost:completion: 签名：参数 %lu 个（%@）返回 %@",
+                (unsigned long)sig.numberOfArguments, types,
+                [NSString stringWithUTF8String:sig.methodReturnType ?: "?"]]);
+        } else {
+            log(@"CarKit 会话请求 · startSessionWithHost:completion: 签名取不到，不调用");
+            return;
+        }
+        CWCrashBreadcrumb("CarKit·构造host");
+        id host = [[hostClass alloc] init];
+        CWCrashBreadcrumb("CarKit·host已返回");
+        NSMutableString *filled = [NSMutableString string];
+        NSArray<NSArray *> *pairs = @[@[@"setDisplayName:", displayName ?: @"CarWithin"],
+                                      @[@"setDeviceIdentifier:", deviceID ?: @""],
+                                      @[@"setSourceVersion:", @"1.0.0"]];
+        for (NSArray *pair in pairs) {
+            if (CWSetObjectProperty(host, pair[0], pair[1])) [filled appendFormat:@"%@ ", pair[0]];
+        }
+        if (CWSetNumericProperty(host, @"setPort:", (unsigned long long)port)) [filled appendString:@"setPort: "];
+        NSData *publicKey = CWPublicKeyFromBundledLeaf();
+        if (publicKey) {
+            if (CWSetObjectProperty(host, @"setPublicKey:", publicKey)) [filled appendString:@"setPublicKey: "];
+        } else {
+            [filled appendString:@"publicKey提取失败 "];
+        }
+        log([NSString stringWithFormat:@"CarKit 会话请求 · host 已构造，填上 %@（%lu 字节公钥）",
+            filled, (unsigned long)publicKey.length]);
+        CWCrashBreadcrumb("CarKit·构造client");
+        id client = [[clientClass alloc] init];
+        CWCrashBreadcrumb("CarKit·client已返回");
+        if ([client respondsToSelector:NSSelectorFromString(@"serviceConnection")]) {
+            CWCrashBreadcrumb("CarKit·读serviceConnection");
+            @try {
+                id connection = ((id (*)(id, SEL))objc_msgSend)(client, NSSelectorFromString(@"serviceConnection"));
+                log([NSString stringWithFormat:@"CarKit 会话请求 · serviceConnection = %@", CWPointerDescribe(connection)]);
+            } @catch (NSException *exception) {
+                log([NSString stringWithFormat:@"CarKit 会话请求 · serviceConnection 异常 %@", exception.name]);
+            }
+        }
+        // 回调块按“指针两参”声明：绝不向参数发消息（可能是标量），只按值分类，
+        // 0x0/0x1 一眼可辨 BOOL，堆指针打类名。这是崩溃纪律的硬边界。
+        void (^completion)(id, id) = ^(id first, id second) {
+            CWCrashBreadcrumb("CarKit·回调已到达");
+            log([NSString stringWithFormat:@"CarKit 会话请求回调 · 第1参 %@，第2参 %@",
+                CWPointerDescribe(first), CWPointerDescribe(second)]);
+        };
+        CWCrashBreadcrumb("CarKit·invoke");
+        ((void (*)(id, SEL, id, id))objc_msgSend)(client, startSel, host, completion);
+        CWCrashBreadcrumb("CarKit·startSession已返回");
+        log(@"CarKit 会话请求 · startSessionWithHost:completion: 已调用，等回调（CarKit 会话请求回调 行）");
+        // 下一轮的证据预置：CarPlayServices 的 CRSSession* 方法清单。
+        dlopen("/System/Library/PrivateFrameworks/CarPlayServices.framework/CarPlayServices", RTLD_LAZY);
+        for (NSString *className in @[@"CRSSessionService", @"CRSSessionController", @"CRSSessionSpecification"]) {
+            Class cls = NSClassFromString(className);
+            if (!cls) continue;
+            unsigned int methodCount = 0;
+            Method *methods = class_copyMethodList(cls, &methodCount);
+            NSMutableArray *selectors = [NSMutableArray array];
+            for (unsigned int i = 0; methods && i < methodCount && i < 20; i++)
+                [selectors addObject:NSStringFromSelector(method_getName(methods[i]))];
+            if (methods) free(methods);
+            if (selectors.count > 0)
+                log([NSString stringWithFormat:@"CarKit 会话请求 · %@ 方法：%@", className, [selectors componentsJoinedByString:@" "]]);
+        }
+    } @catch (NSException *exception) {
+        log([NSString stringWithFormat:@"CarKit 会话请求 · 异常 %@：%@", exception.name, exception.reason]);
+    }
+}
 - (void)reportDiag:(NSString *)text {
     void (^block)(NSString *) = self.onDiagnostic;
     if (!block) return;

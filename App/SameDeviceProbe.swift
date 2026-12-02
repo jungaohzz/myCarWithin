@@ -44,6 +44,9 @@ final class SameDeviceProbe {
     private var experimentStopSession = false
     private var experimentSweepTypes = true
     private var experimentConnInitSelf = true
+    /// 0x4300 到达后调用 CarKit 自己的会话请求 API（CARSessionRequestClient）。
+    private var experimentCarKitRequest = true
+    private var carKitRequestTried = false
     /// TCP 套接字表轮询的上次记录数。-2 表示还没采过基线。
     private var socketRecordsLast: Int = -2
     var onLog: ((String) -> Void)?
@@ -89,13 +92,14 @@ final class SameDeviceProbe {
         experimentStopSession = defaults.object(forKey: "localStopSessionProbe3") as? Bool ?? true
         experimentSweepTypes = defaults.object(forKey: "localSweepTypes3") as? Bool ?? true
         experimentConnInitSelf = defaults.object(forKey: "localConnInitSelf3") as? Bool ?? true
+        experimentCarKitRequest = defaults.object(forKey: "localCarKitSession3") as? Bool ?? true
         transport.registerPropertyHandlers = experimentPropertyHandlers
         transport.publishExplicitly = experimentExplicitPublish
         effectiveTransportType = experimentTransportType
         let os = ProcessInfo.processInfo.operatingSystemVersion
         let wifi = configuration.ssid.isEmpty ? "Wi-Fi 未填写"
             : "Wi-Fi \(configuration.ssid)/信道 \(configuration.wifiChannel)/\(configuration.password.isEmpty ? "开放网络" : "密码 \(configuration.password.utf8.count) 字节")"
-        stage("本机 CarPlay 启动 · iOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion) · 配件 \(configuration.deviceID) · 回调 \(configuration.address):\(configuration.port) · \(wifi) · 传输类型 \(experimentTransportType) · 期望控制连接=\(expectsLocalControl) · 实验：0x1D01 仅 Wi-Fi 声明=\(experimentWifiOnly ? "是" : "否")，0x4301 跳过 Wi-Fi 凭据=\(experimentSkipWifi ? "是" : "否")，0x4301 目标=127.0.0.1=\(experimentLoopback ? "是" : "否")，0x4301 标识回填 0x4300=\(experimentMatchIdent ? "是" : "否")，ACC 自证=\(experimentAccSelfAuth ? "开" : "关")，端点 iAP2_Initialized 自填=\(experimentEndpointInitSelf ? "开" : "关")，属性回调注册=\(experimentPropertyHandlers ? "开" : "关")，显式发布连接=\(experimentExplicitPublish ? "是" : "否")，0x4302 探测=\(experimentStopSession ? "开" : "关")，连接类型扫描=\(experimentSweepTypes ? "开" : "关")，连接 iAP2_Initialized 自填=\(experimentConnInitSelf ? "开" : "关")")
+        stage("本机 CarPlay 启动 · iOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion) · 配件 \(configuration.deviceID) · 回调 \(configuration.address):\(configuration.port) · \(wifi) · 传输类型 \(experimentTransportType) · 期望控制连接=\(expectsLocalControl) · 实验：0x1D01 仅 Wi-Fi 声明=\(experimentWifiOnly ? "是" : "否")，0x4301 跳过 Wi-Fi 凭据=\(experimentSkipWifi ? "是" : "否")，0x4301 目标=127.0.0.1=\(experimentLoopback ? "是" : "否")，0x4301 标识回填 0x4300=\(experimentMatchIdent ? "是" : "否")，ACC 自证=\(experimentAccSelfAuth ? "开" : "关")，端点 iAP2_Initialized 自填=\(experimentEndpointInitSelf ? "开" : "关")，属性回调注册=\(experimentPropertyHandlers ? "开" : "关")，显式发布连接=\(experimentExplicitPublish ? "是" : "否")，0x4302 探测=\(experimentStopSession ? "开" : "关")，连接类型扫描=\(experimentSweepTypes ? "开" : "关")，连接 iAP2_Initialized 自填=\(experimentConnInitSelf ? "开" : "关")，CarKit 会话请求=\(experimentCarKitRequest ? "开" : "关")")
         onLog?("本机传输能力（CoreAccessories）：" + String(DirectAccessoryTransport.apiSummary().prefix(1500)))
         // 0x4300 的系统生成标识长得像 en0 MAC（28:02:44:b1:2b:c2）；把本机 MAC 打出来比对。
         // iOS 可能对 App 返回 02:00:00:00:00:00，这本身也是证据。
@@ -161,6 +165,7 @@ final class SameDeviceProbe {
         heartbeatTimer?.cancel(); heartbeatTimer = nil
         identity = nil; configuration = nil; messageBytes = Data(); sequence = 0x10; acknowledgement = 0
         session = 1; lastPayloadSequence = nil; linked = false; authenticated = false; identified = false; requested = false; controlConnected = false
+        carKitRequestTried = false
         availableTransports = []
         sessionRequests = 0; packetsReceived = 0; messagesReceived = 0; chunksReceived = 0; startedAt = .now()
         socketRecordsLast = -2
@@ -206,6 +211,12 @@ final class SameDeviceProbe {
                 DispatchQueue.main.async {
                     self?.onLog?("XPC 复探（\(tag)）· \(message)")
                 }
+            }
+        }
+        // 猜的名字全部"连接无效"而进程明明在跑：补一轮按 plist 注册名的真实探测。
+        DirectAccessoryTransport.probeRealMachServices(tag) { [weak self] message in
+            DispatchQueue.main.async {
+                self?.onLog?("真实 Mach 复探（\(tag)）· \(message)")
             }
         }
     }
@@ -440,6 +451,21 @@ final class SameDeviceProbe {
             try requestSession(configuration)
             // 首个 0x4301 发出前后各探一轮 Mach 服务，错误码变化=系统动了状态机。
             probeMachServices(tag: "首个 0x4301 后")
+            // 旗舰实验：0x4300 已证明系统侧 CarPlay 栈活着，但四通道全静默说明
+            // accessoryd 不翻译 0x4301。改走系统自己的发起路径：CarKit 的
+            // CARSessionRequestClient.startSessionWithHost。纯 ObjC runtime，
+            // 与 ACC 共享对象零交集，主队列同步调用。
+            if experimentCarKitRequest && !carKitRequestTried {
+                carKitRequestTried = true
+                onLog?("CarKit 会话请求 · 0x4300 到达后改走系统自身发起路径（CARSessionRequestClient.startSessionWithHost）")
+                DirectAccessoryTransport.attemptCarKitSessionRequest(
+                    withDisplayName: configuration.name, deviceID: configuration.deviceID,
+                    port: UInt(configuration.port)) { [weak self] message in
+                    DispatchQueue.main.async {
+                        self?.onLog?(message)
+                    }
+                }
+            }
             if !requested {
                 // 0x4301 被系统受理后属性表是否变化，是“谁消费了启动请求”的直接证据。
                 let run = generation

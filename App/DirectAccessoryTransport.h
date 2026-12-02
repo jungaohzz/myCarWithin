@@ -53,6 +53,18 @@ void CWCrashBreadcrumb(const char *crumb);
 /// Opens a real XPC connection to a Mach service and reports handshake outcome.
 /// Connecting and cancelling is side-effect free; the daemon sees a short-lived client.
 + (void)xpcProbe:(NSString *)service log:(void (^)(NSString *message))log;
+/// Reads the MachServices names the system daemons actually registered with launchd
+/// (LaunchDaemon plists + the ACCCarPlayService XPC bundle plist), logs the origins
+/// once, then XPC-probes each real name. The guessed names all returned "invalid".
++ (void)probeRealMachServices:(NSString *)tag log:(void (^)(NSString *message))log;
+/// CarKit private-API experiment: build a CARSessionRequestHost (display name,
+/// identifier, port, public key from the bundled leaf cert) and invoke
+/// startSessionWithHost:completion: on CARSessionRequestClient — the system's own
+/// same-device CarPlay request path, instead of waiting for accessoryd to act on 0x4301.
++ (void)attemptCarKitSessionRequestWithDisplayName:(NSString *)displayName
+                                          deviceID:(NSString *)deviceID
+                                              port:(NSUInteger)port
+                                               log:(void (^)(NSString *message))log;
 /// Kernel process list via libproc. The ps/launchctl binaries are absent on iOS,
 /// so this is the only way to see whether iapd/carplay-like processes run at all.
 + (NSString *)processListSummary;
