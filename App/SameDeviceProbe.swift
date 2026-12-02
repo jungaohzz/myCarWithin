@@ -33,6 +33,9 @@ final class SameDeviceProbe {
     private var experimentLoopback = false
     // 0x4300 提供的传输标识：系统为本机端点生成的值，0x4301 匹配实验用它回填参数 3。
     private var availableTransports: [(type: UInt8, identifier: String)] = []
+    /// 0x4300 通告的传输 type，跨会话保留：0x1D01 在收到 0x4300 之前发送，
+    /// 只有第二次会话才可能带上系统给的 type。
+    private var announcedTransportType: UInt8?
     private var experimentMatchIdent = false
     private var experimentAccSelfAuth = true
     private var experimentEndpointInitSelf = true
@@ -244,9 +247,20 @@ final class SameDeviceProbe {
                 onLog?("警告：0x4301 告知的地址 \(configuration.address) 与当前 en0 \(live) 不一致；守护进程若按此地址回连会连到错误主机")
             }
         }
-        // 0x4301 匹配实验：参数 3 的设备标识默认是 App 自己的配件 MAC；实验时回填 0x4300
-        // 里系统给出的标识。系统给了两个（MAC 样式 + 串号样式），MAC 优先、逐次轮换：
-        // 每条 0x4301 都是独立消息，一轮跑完两个标识的匹配数据都有。
+        // 0x4301 参数矩阵：标识（参数 3）在 0x4300 的两个系统标识间轮换已证双空；
+        // 剩余未验证变量只有参数 4（一直空串）与参数 5（一直 "509.11"）。矩阵轮换：
+        // 每条 0x4301 都是独立消息，一 run 同时采齐 6 种组合的应答数据。
+        // 509.11 = AirPlayOSBuildNumber 常见值；参数 4 在参考项目里也是空串，
+        // 变体试 "1"（可能的 playout 参数）与其他 build 号。
+        let variants: [AccessoryMessages.SessionVariant] = [
+            .init(name: "基线(参数4空,参数5=509.11)"),
+            .init(name: "参数4=1", parameter4: "1"),
+            .init(name: "参数5=496.41", parameter5: "496.41"),
+            .init(name: "参数4=1,参数5=496.41", parameter4: "1", parameter5: "496.41"),
+            .init(name: "参数4=AA:58:FA:98:4F:61", parameter4: "AA:58:FA:98:4F:61"),
+            .init(name: "参数4=AirPlay", parameter4: "AirPlay"),
+        ]
+        let variant = variants[(sessionRequests - 1) % variants.count]
         var deviceID = configuration.deviceID
         if experimentMatchIdent, !availableTransports.isEmpty {
             let ordered = availableTransports.sorted {
@@ -259,12 +273,12 @@ final class SameDeviceProbe {
         let wifiText = wifi.map {
             "Wi-Fi \($0.ssid)（信道 \(Int($0.channel))，\($0.password.isEmpty ? "开放" : "密码 \($0.password.utf8.count) 字节")）"
         } ?? "不携带 Wi-Fi 组（实验）"
-        onLog?(String(format: "第 %d 次发送 0x4301 启动 CarPlay（启动后 %.1f 秒）：目标 %@:%d，%@，标识 %@，认证=%@，识别=%@%@",
+        onLog?(String(format: "第 %d 次发送 0x4301 启动 CarPlay（启动后 %.1f 秒）：目标 %@:%d，%@，标识 %@，认证=%@，识别=%@，变体=%@%@",
             sessionRequests, elapsed, target, Int(configuration.port), wifiText,
-            deviceID, authenticated ? "是" : "否", identified ? "是" : "否",
+            deviceID, authenticated ? "是" : "否", identified ? "是" : "否", variant.name,
             experimentLoopback ? "，回环实验（真实监听地址 \(configuration.address)）" : ""))
         try send(AccessoryMessages.startSession(address: target, port: configuration.port,
-            deviceID: deviceID, wifi: wifi), logFullPayload: wifi?.password.isEmpty != false)
+            deviceID: deviceID, wifi: wifi, variant: variant), logFullPayload: wifi?.password.isEmpty != false)
     }
     private func stage(_ message: String) { onLog?(message); onStage?(message) }
     private func finish(_ message: String) {
@@ -376,8 +390,16 @@ final class SameDeviceProbe {
                 let accepted = transport.setConnectionProperty("iAP2_Initialized", value: NSNumber(value: true))
                 onLog?("连接属性自填 · iAP2_Initialized=true 调用\(accepted ? "完成" : "未发出")")
             }
-        case 0x1d00: try send(AccessoryMessages.identification(name: configuration.name, deviceID: configuration.deviceID,
-                                                              wifiOnly: experimentWifiOnly))
+        case 0x1d00:
+            // 0x4300 通告的传输 type=1 语义未破译（WiFi 组现声明 type=3）。上一会话
+            // 若已收到 0x4300，本会话的 0x1D01 就用系统给的 type 回填——系统认不认
+            // type 匹配，是 0x4301 零应答的候选解释之一。
+            let announcedType = announcedTransportType
+            if let announcedType {
+                onLog?("0x1D01 type 实验 · WiFi 传输组 type 回填 0x4300 通告的 \(announcedType)（原 3）")
+            }
+            try send(AccessoryMessages.identification(name: configuration.name, deviceID: configuration.deviceID,
+                                                       wifiOnly: experimentWifiOnly, wifiTransportType: announcedType.map { UInt16($0) }))
         case 0x1d02:
             identified = true; stage("iOS 已接受配件识别，正在等待 CarPlay 可用通知")
             // 日志里端点属性 iAP2_Initialized 一直是 <null>：补一次显式写入，
@@ -407,6 +429,7 @@ final class SameDeviceProbe {
                 }
             }
             availableTransports = transports
+            announcedTransportType = transports.first?.type
             if !transports.isEmpty {
                 onLog?("0x4300 系统生成标识：\(transports.map { "type=\($0.type)/\($0.identifier)" }.joined(separator: "，"))")
             }
