@@ -53,8 +53,13 @@ final class SameDeviceProbe {
     var onStage: ((String) -> Void)?
 
     func start(configuration: ReceiverConfiguration, identity: AccessoryIdentity, expectsLocalControl: Bool = true) {
+        let previousStop = startedAt
         stop(); active = true; self.identity = identity; self.configuration = configuration
         cwCrumb("本机CarPlay·启动")
+        // 上一次会话的销毁在 accessoryd 侧异步结算：间隔太短时新旧对象的销毁/创建
+        // 会交错（12-02 崩溃 122152 即 5 秒 3 次启动）。把间隔打出来，崩没崩都有据可查。
+        let gapMs = Int((DispatchTime.now().uptimeNanoseconds - previousStop.uptimeNanoseconds) / 1_000_000)
+        onLog?("会话间隔 · 距上一次会话启动 \(gapMs) 毫秒（小于 2000 毫秒时旧销毁可能未结算完，有崩溃风险）")
         self.expectsLocalControl = expectsLocalControl
         startedAt = .now()
         let defaults = UserDefaults.standard

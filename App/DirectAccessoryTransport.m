@@ -1309,13 +1309,23 @@ static NSString *ReadRemoteString(mach_port_t task, uint64_t address, size_t lim
             ((void (*)(id, SEL, id))objc_msgSend)(self.client, NSSelectorFromString(@"setDelegate:"), nil);
     } @catch (NSException *exception) { /* The probe is dropped regardless. */ }
     self.delegateProbe = nil;
+    // 12-02 崩溃日志（122152）5 秒内 3 次启动、崩在第 3 次会话发完 0x1D1 之后：
+    // 前一次会话的销毁在 accessoryd 侧异步结算，新会话立刻复用同一个 sharedClient
+    // 建对象。销毁/创建交错时客户端内部字典可能被并发改写。每次销毁前后都留面包屑，
+    // 下次崩溃能看出是否死在销毁路径上。
     @try {
-        if (self.endpoint && HasMethod(self.client, @"destroyEndpointWithUUID:", 1))
+        if (self.endpoint && HasMethod(self.client, @"destroyEndpointWithUUID:", 1)) {
+            CWCrashBreadcrumb("transport·销毁端点");
             ((void (*)(id, SEL, id))objc_msgSend)(self.client, NSSelectorFromString(@"destroyEndpointWithUUID:"), self.endpoint);
+            CWCrashBreadcrumb("transport·销毁端点已返回");
+        }
     } @catch (NSException *exception) { /* Continue cleaning up the connection. */ }
     @try {
-        if (self.connection && HasMethod(self.client, @"destroyConnectionWithUUID:", 1))
+        if (self.connection && HasMethod(self.client, @"destroyConnectionWithUUID:", 1)) {
+            CWCrashBreadcrumb("transport·销毁连接");
             ((void (*)(id, SEL, id))objc_msgSend)(self.client, NSSelectorFromString(@"destroyConnectionWithUUID:"), self.connection);
+            CWCrashBreadcrumb("transport·销毁连接已返回");
+        }
     } @catch (NSException *exception) { /* State is cleared even when the OS refuses cleanup. */ }
     self.endpoint = nil; self.connection = nil; self.client = nil;
 }
