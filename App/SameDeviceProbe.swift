@@ -61,12 +61,13 @@ final class SameDeviceProbe {
         experimentWifiOnly = defaults.bool(forKey: "localWifiOnlyIdent")
         experimentSkipWifi = defaults.bool(forKey: "localSkipWifi")
         experimentLoopback = defaults.bool(forKey: "localLoopbackSession")
-        experimentMatchIdent = defaults.bool(forKey: "localMatch4300Ident")
+        // 键名带 2：换新键是为了让默认值=开不受旧键里已存的"关"拖累（用户明确要求默认全开）。
+        experimentMatchIdent = defaults.object(forKey: "localMatch4300Ident2") as? Bool ?? true
         experimentAccSelfAuth = defaults.object(forKey: "localAccSelfAuth") as? Bool ?? true
         experimentEndpointInitSelf = defaults.object(forKey: "localEndpointInitSelf") as? Bool ?? true
         experimentPropertyHandlers = defaults.object(forKey: "localPropertyHandlers") as? Bool ?? true
         experimentExplicitPublish = defaults.bool(forKey: "localExplicitPublish")
-        experimentStopSession = defaults.bool(forKey: "localStopSessionProbe")
+        experimentStopSession = defaults.object(forKey: "localStopSessionProbe2") as? Bool ?? true
         experimentSweepTypes = defaults.object(forKey: "localSweepTypes") as? Bool ?? true
         experimentConnInitSelf = defaults.object(forKey: "localConnInitSelf") as? Bool ?? true
         transport.registerPropertyHandlers = experimentPropertyHandlers
@@ -80,6 +81,10 @@ final class SameDeviceProbe {
         // 0x4300 的系统生成标识长得像 en0 MAC（28:02:44:b1:2b:c2）；把本机 MAC 打出来比对。
         // iOS 可能对 App 返回 02:00:00:00:00:00，这本身也是证据。
         onLog?("本机 en0 MAC · \(ReceiverConfiguration.wifiMACAddress() ?? "读取失败")（用于比对 0x4300 系统生成标识）")
+        // 0x4301 要有人应答，系统侧就得有 carplayd/iapd 在跑。libproc 只读快照，
+        // 不碰任何 ACC 对象，无竞态面；若这里为空，无回连就有了直接解释。
+        let procDetail = DirectAccessoryTransport.processDetail(for: ["carplayd", "iapd", "accessoryd", "CarPlayUIServices", "CarKit"])
+        onLog?("系统 CarPlay 相关进程 · \(procDetail.isEmpty ? "未发现 carplayd/iapd 类进程（0x4301 无人应答的直接解释）" : procDetail)")
         transport.onDiagnostic = { [weak self] message in
             self?.onLog?(message)
         }
@@ -176,13 +181,15 @@ final class SameDeviceProbe {
             }
         }
         // 0x4301 匹配实验：参数 3 的设备标识默认是 App 自己的配件 MAC；实验时回填 0x4300
-        // 里系统给出的标识（优先 MAC 样式），检验守护进程是否按这个值匹配端点。
+        // 里系统给出的标识。系统给了两个（MAC 样式 + 串号样式），MAC 优先、逐次轮换：
+        // 每条 0x4301 都是独立消息，一轮跑完两个标识的匹配数据都有。
         var deviceID = configuration.deviceID
         if experimentMatchIdent, !availableTransports.isEmpty {
-            let macStyle = availableTransports.first { $0.identifier.contains(":") }?.identifier
-                ?? availableTransports[0].identifier
-            onLog?("0x4301 标识实验：参数 3 回填 0x4300 提供的 \(macStyle)（原 \(configuration.deviceID)）")
-            deviceID = macStyle
+            let ordered = availableTransports.sorted {
+                $0.identifier.contains(":") && !$1.identifier.contains(":")
+            }
+            deviceID = ordered[(sessionRequests - 1) % ordered.count].identifier
+            onLog?("0x4301 标识实验（第 \(sessionRequests) 次）：参数 3 回填 0x4300 提供的 \(deviceID)（原 \(configuration.deviceID)）")
         }
         let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startedAt.uptimeNanoseconds) / 1_000_000_000
         let wifiText = wifi.map {
@@ -193,7 +200,7 @@ final class SameDeviceProbe {
             deviceID, authenticated ? "是" : "否", identified ? "是" : "否",
             experimentLoopback ? "，回环实验（真实监听地址 \(configuration.address)）" : ""))
         try send(AccessoryMessages.startSession(address: target, port: configuration.port,
-            deviceID: deviceID, wifi: wifi))
+            deviceID: deviceID, wifi: wifi), logFullPayload: wifi?.password.isEmpty != false)
     }
     private func stage(_ message: String) { onLog?(message); onStage?(message) }
     private func finish(_ message: String) {
@@ -204,15 +211,21 @@ final class SameDeviceProbe {
     private func ack() throws {
         try transport.send(IAP2Packet(control: 0x40, sequence: sequence, acknowledgement: acknowledgement, session: 0).encoded())
     }
-    private func send(_ message: IAP2Message) throws {
+    private func send(_ message: IAP2Message, logFullPayload: Bool = false) throws {
         cwCrumb(String(format: "iAP2·发送0x%04X", message.id))
         sequence &+= 1
         let payload = try message.encoded()
         let fields = message.parameters
             .map { "\($0.id)=\($0.value.count)B" }
             .joined(separator: "，")
-        // 0x4301 含 Wi-Fi 密码，只记录字段结构不打印十六进制内容。
-        let content = message.id == 0x4301 ? "（含 Wi-Fi 凭据，不打印内容）" : "：\(hexPreview(payload, limit: 320))"
+        // 0x4301 的字节要逐个核对（标识回填实验看的就是参数 3 的原文）：
+        // 开放网络/无 Wi-Fi 组时全量打印；带密码的网络仍只记字段结构。
+        let content: String
+        if message.id == 0x4301 {
+            content = logFullPayload ? "：\(hexPreview(payload, limit: 512))" : "（含 Wi-Fi 凭据，不打印内容）"
+        } else {
+            content = "：\(hexPreview(payload, limit: 320))"
+        }
         onLog?(String(format: "发送 iAP2 消息 0x%04X（%d 个参数\(fields.isEmpty ? "" : "：\(fields)")，%d 字节，seq=%d）%@",
                       message.id, message.parameters.count, payload.count, Int(sequence), content))
         try transport.send(IAP2Packet(control: 0x40, sequence: sequence, acknowledgement: acknowledgement,
@@ -368,18 +381,28 @@ final class SameDeviceProbe {
             if experimentStopSession {
                 // 0x4302 = StopSession：真实接收端会在会话结束后发它；
                 // 若系统对它有应答（如 0x4303 RejectSession），说明会话层还在，只是不启动。
+                // 定在 38 秒（最后一次 0x4301 在 35.3 秒之后）：先让重试全部发完，
+                // 探测消息不会污染重试；仍在 45 秒窗口内，应答来得及被记进日志。
                 let run = generation
-                DispatchQueue.main.asyncAfter(deadline: .now() + 7) { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 38) { [weak self] in
                     guard let self, self.active, self.generation == run, !self.controlConnected else { return }
                     do {
                         let wifi = self.experimentSkipWifi ? nil : try AccessoryMessages.WiFi(
                             ssid: configuration.ssid, password: configuration.password,
                             channel: configuration.wifiChannel)
+                        // 与 0x4301 标识实验一致：参数 3 也用 0x4300 回填值（MAC 优先），
+                        // 否则探测消息带着旧标识，守护进程可能根本匹配不上。
+                        var probeID = configuration.deviceID
+                        if self.experimentMatchIdent, !self.availableTransports.isEmpty {
+                            probeID = self.availableTransports.first { $0.identifier.contains(":") }?.identifier
+                                ?? self.availableTransports[0].identifier
+                        }
                         let start = try AccessoryMessages.startSession(
                             address: self.experimentLoopback ? "127.0.0.1" : configuration.address,
-                            port: configuration.port, deviceID: configuration.deviceID, wifi: wifi)
-                        self.onLog?("0x4302 探测 · 发送 StopSession，观察系统是否回复或改变属性")
-                        try self.send(IAP2Message(id: 0x4302, parameters: start.parameters))
+                            port: configuration.port, deviceID: probeID, wifi: wifi)
+                        self.onLog?("0x4302 探测 · 发送 StopSession（参数 3 标识 \(probeID)），观察系统是否回复或改变属性")
+                        try self.send(IAP2Message(id: 0x4302, parameters: start.parameters),
+                            logFullPayload: wifi?.password.isEmpty != false)
                     } catch {
                         self.onLog?("0x4302 探测 · 构造或发送失败：\(error)")
                     }

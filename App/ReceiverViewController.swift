@@ -925,12 +925,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         defaults.set(transport, forKey: "localTransportType")
         defaults.set(localWifiOnlySwitch.isOn, forKey: "localWifiOnlyIdent")
         defaults.set(localSkipWifiSwitch.isOn, forKey: "localSkipWifi")
-        defaults.set(localMatch4300Switch.isOn, forKey: "localMatch4300Ident")
+        defaults.set(localMatch4300Switch.isOn, forKey: "localMatch4300Ident2")
         defaults.set(localAccSelfAuthSwitch.isOn, forKey: "localAccSelfAuth")
         defaults.set(localEndpointInitSwitch.isOn, forKey: "localEndpointInitSelf")
         defaults.set(localPropertyHandlersSwitch.isOn, forKey: "localPropertyHandlers")
         defaults.set(localExplicitPublishSwitch.isOn, forKey: "localExplicitPublish")
-        defaults.set(localStopSessionSwitch.isOn, forKey: "localStopSessionProbe")
+        defaults.set(localStopSessionSwitch.isOn, forKey: "localStopSessionProbe2")
         defaults.set(localSweepTypesSwitch.isOn, forKey: "localSweepTypes")
         defaults.set(localConnInitSwitch.isOn, forKey: "localConnInitSelf")
         defaults.set(loopback, forKey: "localLoopbackSession")
@@ -2262,7 +2262,7 @@ extension ReceiverViewController {
         localWifiOnlySwitch.addTarget(self, action: #selector(localExperimentChanged), for: .valueChanged)
         localSkipWifiSwitch.isOn = defaults.bool(forKey: "localSkipWifi")
         localSkipWifiSwitch.addTarget(self, action: #selector(localExperimentChanged), for: .valueChanged)
-        localMatch4300Switch.isOn = defaults.bool(forKey: "localMatch4300Ident")
+        localMatch4300Switch.isOn = defaults.object(forKey: "localMatch4300Ident2") as? Bool ?? true
         localMatch4300Switch.addTarget(self, action: #selector(localExperimentChanged), for: .valueChanged)
         localAccSelfAuthSwitch.isOn = defaults.object(forKey: "localAccSelfAuth") as? Bool ?? true
         localAccSelfAuthSwitch.addTarget(self, action: #selector(localExperimentChanged), for: .valueChanged)
@@ -2272,7 +2272,7 @@ extension ReceiverViewController {
         localPropertyHandlersSwitch.addTarget(self, action: #selector(localExperimentChanged), for: .valueChanged)
         localExplicitPublishSwitch.isOn = defaults.bool(forKey: "localExplicitPublish")
         localExplicitPublishSwitch.addTarget(self, action: #selector(localExperimentChanged), for: .valueChanged)
-        localStopSessionSwitch.isOn = defaults.bool(forKey: "localStopSessionProbe")
+        localStopSessionSwitch.isOn = defaults.object(forKey: "localStopSessionProbe2") as? Bool ?? true
         localStopSessionSwitch.addTarget(self, action: #selector(localExperimentChanged), for: .valueChanged)
         localSweepTypesSwitch.isOn = defaults.object(forKey: "localSweepTypes") as? Bool ?? true
         localSweepTypesSwitch.addTarget(self, action: #selector(localExperimentChanged), for: .valueChanged)
