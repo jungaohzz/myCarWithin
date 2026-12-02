@@ -150,25 +150,31 @@ final class SameDeviceProbe {
     }
 
     /// 等待窗口内每 5 秒轮询内核 TCP 表：回连尝试即使失败也会先留下一条 socket
-    /// 记录（SYN_SENT 也是记录）。计数变化时打印全表 hex 供离线解码。sysctl 纯
-    /// 只读、不碰 ACC 对象，主队列跑无竞态面。
+    /// 记录（SYN_SENT 也是记录）。计数变化时打印全表 hex 供离线解码。
+    /// sysctl 与 hex 拼串放到并发全局队列：5 秒节奏不受主队列上的 dump/收包阻塞；
+    /// 状态更新与记日志跳回主队列（socketRecordsLast 只在主线程碰，onLog 消费方在主线程）。
     private func pollSocketTable(atSecond second: Int, run: UUID) {
         guard active, generation == run else { return }
-        let count = DirectAccessoryTransport.tcpSocketRecordCount()
-        if count >= 0 {
-            if socketRecordsLast == -2 {
-                onLog?("TCP 表轮询基线 · \(count) 条记录（之后每 5 秒轮询，计数变化即打印全表）")
-            } else if count != socketRecordsLast {
-                onLog?("TCP 表轮询 · \(second) 秒：记录数 \(socketRecordsLast) → \(count)（有进程建立/关闭了连接）：\(String(DirectAccessoryTransport.tcpSocketTableSummary().prefix(600)))")
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let count = DirectAccessoryTransport.tcpSocketRecordCount()
+            let summary = count >= 0 ? DirectAccessoryTransport.tcpSocketTableSummary() : ""
+            DispatchQueue.main.async {
+                guard let self, self.active, self.generation == run else { return }
+                if count >= 0 {
+                    if self.socketRecordsLast == -2 {
+                        self.onLog?("TCP 表轮询基线 · \(count) 条记录（之后每 5 秒轮询，计数变化即打印全表）")
+                    } else if count != self.socketRecordsLast {
+                        self.onLog?("TCP 表轮询 · \(second) 秒：记录数 \(self.socketRecordsLast) → \(count)（有进程建立/关闭了连接）：\(String(summary.prefix(600)))")
+                    }
+                    self.socketRecordsLast = count
+                } else {
+                    self.onLog?("TCP 表轮询 · \(second) 秒：sysctl 读取失败")
+                }
+                guard second + 5 <= 45 else { return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+                    self?.pollSocketTable(atSecond: second + 5, run: run)
+                }
             }
-            socketRecordsLast = count
-        } else {
-            onLog?("TCP 表轮询 · \(second) 秒：sysctl 读取失败")
-        }
-        guard second + 5 <= 45 else { return }
-        let next = second + 5
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
-            self?.pollSocketTable(atSecond: next, run: run)
         }
     }
 
