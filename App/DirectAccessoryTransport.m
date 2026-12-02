@@ -730,6 +730,24 @@ static NSString *ReadRemoteString(mach_port_t task, uint64_t address, size_t lim
     }
     return out;
 }
++ (NSInteger)tcpSocketRecordCount {
+    size_t length = 0;
+    if (sysctlbyname("net.inet.tcp.pcblist", NULL, &length, NULL, 0) != 0 || length == 0) return -1;
+    uint8_t *buffer = malloc(length);
+    if (!buffer) return -1;
+    if (sysctlbyname("net.inet.tcp.pcblist", buffer, &length, NULL, 0) != 0) { free(buffer); return -1; }
+    uint32_t offset = 0;
+    NSInteger records = 0;
+    while (offset + 16 <= length) {
+        uint32_t recordLength = 0;
+        memcpy(&recordLength, buffer + offset, 4);
+        if (recordLength < 16 || offset + recordLength > length) break;
+        records++;
+        offset += recordLength;
+    }
+    free(buffer);
+    return records;
+}
 + (NSString *)tcpSocketTableSummary {
     CWCrashBreadcrumb("探针·TCP套接字表");
     size_t length = 0;

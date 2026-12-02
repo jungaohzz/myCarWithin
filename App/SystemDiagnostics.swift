@@ -503,10 +503,11 @@ final class SystemDiagnostics: @unchecked Sendable {
     /// task_for_pid + 远程 dyld 镜像枚举：正在运行的 iapd/backboardd/SpringBoard 是否
     /// 加载了 CarPlay 代码。区分“代码在系统里但没进程用”与“这些进程里根本没有”。
     private func scanRemoteProcessImages() {
-        // bluetoothd 走无线 CarPlay 的蓝牙握手，sharingd 管 AirPlay/接力，
-        // mediaremoted 是媒体路由；任何一个加载了 CarKit/CarPlay 类都是强证据。
+        // 12-02 日志证明 15.6 的真实消费者进程是 ACCCarPlayService/carkitd/accessoryd
+        // （没有 carplayd/iapd/wifid）；对真实进程做镜像枚举，命中即"应答代码在运行"。
+        // bluetoothd/sharingd/mediaremoted 保留：任一加载 CarKit 类都是辅助证据。
         logBlock("远程镜像", DirectAccessoryTransport.remoteImageList(forProcessNames:
-            ["iapd", "backboardd", "SpringBoard", "bluetoothd", "sharingd", "mediaremoted", "wifid"]))
+            ["ACCCarPlayService", "carkitd", "accessoryd", "backboardd", "SpringBoard", "bluetoothd", "sharingd", "mediaremoted"]))
     }
 
     /// _dyld_shared_cache_contains_path：CarPlay 相关框架是否存在于系统镜像，
@@ -1032,7 +1033,20 @@ final class SystemDiagnostics: @unchecked Sendable {
                          "com.apple.carplay.sessionStart",
                          "com.apple.carkit.sessionStarted",
                          "com.apple.iap2.sessionStarted",
-                         "com.apple.CoreAccessories.sessionStarted"]
+                         "com.apple.CoreAccessories.sessionStarted",
+                         // 12-02 日志证明 15.6 没有 carplayd，真实进程是 carkitd/
+                         // accessoryd/ACCCarPlayService；命名空间跟着真实进程走。
+                         "com.apple.carkitd.sessionStarted",
+                         "com.apple.carkitd.sessionStart",
+                         "com.apple.accessoryd.sessionStarted",
+                         "com.apple.accessoryd.accessoryAttached",
+                         "com.apple.iapd.sessionStarted",
+                         "com.apple.iap2d.sessionStarted",
+                         "com.apple.iap.connected",
+                         "com.apple.acc.sessionStarted",
+                         "com.apple.CarPlayApp.sessionStarted",
+                         "com.apple.carkit.sessionUpdate",
+                         "com.apple.carplay.sessionUpdate"]
             AppLog.record("Darwin 通知监听开始 · \(seconds) 秒 · \(names.count) 个候选名（名字为推测，命中即强证据）")
             var tokens: [(Int32, String)] = []
             let hitLock = NSLock()

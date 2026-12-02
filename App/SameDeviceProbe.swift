@@ -41,6 +41,8 @@ final class SameDeviceProbe {
     private var experimentStopSession = false
     private var experimentSweepTypes = true
     private var experimentConnInitSelf = true
+    /// TCP 套接字表轮询的上次记录数。-2 表示还没采过基线。
+    private var socketRecordsLast: Int = -2
     var onLog: ((String) -> Void)?
 
     private func hexPreview(_ data: Data, limit: Int = 96) -> String {
@@ -81,10 +83,12 @@ final class SameDeviceProbe {
         // 0x4300 的系统生成标识长得像 en0 MAC（28:02:44:b1:2b:c2）；把本机 MAC 打出来比对。
         // iOS 可能对 App 返回 02:00:00:00:00:00，这本身也是证据。
         onLog?("本机 en0 MAC · \(ReceiverConfiguration.wifiMACAddress() ?? "读取失败")（用于比对 0x4300 系统生成标识）")
-        // 0x4301 要有人应答，系统侧就得有 carplayd/iapd 在跑。libproc 只读快照，
-        // 不碰任何 ACC 对象，无竞态面；若这里为空，无回连就有了直接解释。
-        let procDetail = DirectAccessoryTransport.processDetail(for: ["carplayd", "iapd", "accessoryd", "CarPlayUIServices", "CarKit"])
-        onLog?("系统 CarPlay 相关进程 · \(procDetail.isEmpty ? "未发现 carplayd/iapd 类进程（0x4301 无人应答的直接解释）" : procDetail)")
+        // 0x4301 要有人应答，系统侧就得有消费者进程在跑。libproc 只读快照，
+        // 不碰任何 ACC 对象，无竞态面。needle 用子串：12-02 日志证明 15.6 的
+        // 真实进程名是 ACCCarPlayService/carkitd/accessoryd（没有 carplayd），
+        // "carplayd" 这种全名匹配会漏掉 ACCCarPlayService。
+        let procDetail = DirectAccessoryTransport.processDetail(for: ["carplay", "carkit", "iap", "accessor"])
+        onLog?("系统 CarPlay 相关进程 · \(procDetail.isEmpty ? "未发现 CarPlay/配件类进程（0x4301 无人应答的直接解释）" : procDetail)")
         transport.onDiagnostic = { [weak self] message in
             self?.onLog?(message)
         }
@@ -108,6 +112,7 @@ final class SameDeviceProbe {
             stage("已创建本机配件端点（传输类型 \(effectiveTransportType)，CoreAccessories 连接类型 \(transport.connectionTypeDescription ?? "?")），正在建立 iAP2")
             transport.dumpConnectionState("端点创建后基线")
             startHeartbeat()
+            pollSocketTable(atSecond: 0, run: run)
             try transport.send(IAP2Packet.presence)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
                 guard let self, self.active, self.generation == run else { return }
@@ -141,6 +146,45 @@ final class SameDeviceProbe {
         session = 1; lastPayloadSequence = nil; linked = false; authenticated = false; identified = false; requested = false; controlConnected = false
         availableTransports = []
         sessionRequests = 0; packetsReceived = 0; messagesReceived = 0; chunksReceived = 0; startedAt = .now()
+        socketRecordsLast = -2
+    }
+
+    /// 等待窗口内每 5 秒轮询内核 TCP 表：回连尝试即使失败也会先留下一条 socket
+    /// 记录（SYN_SENT 也是记录）。计数变化时打印全表 hex 供离线解码。sysctl 纯
+    /// 只读、不碰 ACC 对象，主队列跑无竞态面。
+    private func pollSocketTable(atSecond second: Int, run: UUID) {
+        guard active, generation == run else { return }
+        let count = DirectAccessoryTransport.tcpSocketRecordCount()
+        if count >= 0 {
+            if socketRecordsLast == -2 {
+                onLog?("TCP 表轮询基线 · \(count) 条记录（之后每 5 秒轮询，计数变化即打印全表）")
+            } else if count != socketRecordsLast {
+                onLog?("TCP 表轮询 · \(second) 秒：记录数 \(socketRecordsLast) → \(count)（有进程建立/关闭了连接）：\(String(DirectAccessoryTransport.tcpSocketTableSummary().prefix(600)))")
+            }
+            socketRecordsLast = count
+        } else {
+            onLog?("TCP 表轮询 · \(second) 秒：sysctl 读取失败")
+        }
+        guard second + 5 <= 45 else { return }
+        let next = second + 5
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            self?.pollSocketTable(atSecond: next, run: run)
+        }
+    }
+
+    /// 0x4301 前后各探一轮 Mach 服务：受理会话请求可能让系统动态注册服务，
+    /// bootstrap 错误码从 1102（命名空间不可见）变成别的值——前后差异即证据。
+    /// xpcProbe 自含异步、连上即取消，无副作用；回调可能来自任意队列，跳回主队列再记日志。
+    private func probeMachServices(tag: String) {
+        let candidates = ["com.apple.carkitd", "com.apple.accessoryd", "com.apple.iapd",
+                           "com.apple.iap2d", "com.apple.CarPlayApp.service"]
+        for name in candidates {
+            DirectAccessoryTransport.xpcProbe(name) { [weak self] message in
+                DispatchQueue.main.async {
+                    self?.onLog?("XPC 复探（\(tag)）· \(message)")
+                }
+            }
+        }
     }
 
     /// 每 10 秒一行，证明 iAP2 链路本身仍然活着——CarPlay 守护进程不回连时，
@@ -351,6 +395,8 @@ final class SameDeviceProbe {
                 return
             }
             try requestSession(configuration)
+            // 首个 0x4301 发出前后各探一轮 Mach 服务，错误码变化=系统动了状态机。
+            probeMachServices(tag: "首个 0x4301 后")
             if !requested {
                 // 0x4301 被系统受理后属性表是否变化，是“谁消费了启动请求”的直接证据。
                 let run = generation
@@ -376,6 +422,7 @@ final class SameDeviceProbe {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 40) { [weak self] in
                     guard let self, self.active, self.generation == run else { return }
                     self.transport.dumpConnectionState("等待 40 秒后（超时前）")
+                    self.probeMachServices(tag: "40 秒复探")
                 }
             }
             if experimentStopSession {

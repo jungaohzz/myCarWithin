@@ -74,6 +74,9 @@ void CWCrashBreadcrumb(const char *crumb);
 /// Raw net.inet.tcp.pcblist snapshot: record count plus leading raw bytes,
 /// because socket structs differ per OS version and hex can be decoded offline.
 + (NSString *)tcpSocketTableSummary;
+/// Record count only, cheap enough to poll every few seconds: a daemon that
+/// starts connecting out leaves a record behind even if the attempt fails.
++ (NSInteger)tcpSocketRecordCount;
 /// Same for net.inet.udp.pcblist: mDNS/AirPlay discovery and AirPlay media are UDP,
 /// and a UDP listener is invisible to the TCP table.
 + (NSString *)udpSocketTableSummary;
