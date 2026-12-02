@@ -513,6 +513,18 @@ final class SameDeviceProbe {
                 }
                 sessionStatusTimer = timer
                 timer.resume()
+                // +30 秒：变体 4(+18s)/直连守护进程(+27s)都已发生，0x4302 探测在 +38s，
+                // 这个窗口内查两件“资格”证据：CarPlay 外壳视角的会话状态、配对车辆持久记录。
+                let shellRun = generation
+                DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+                    guard let self, self.active, self.generation == shellRun else { return }
+                    DirectAccessoryTransport.logCarPlayShellProbe { [weak self] message in
+                        DispatchQueue.main.async { self?.onLog?(message) }
+                    }
+                    DirectAccessoryTransport.logPairedVehicles { [weak self] message in
+                        DispatchQueue.main.async { self?.onLog?(message) }
+                    }
+                }
             }
             if !requested {
                 // 0x4301 被系统受理后属性表是否变化，是“谁消费了启动请求”的直接证据。

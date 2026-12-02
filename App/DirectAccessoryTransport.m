@@ -1329,6 +1329,96 @@ static NSData *CWPublicKeyFromBundledLeaf(void) {
                         log([NSString stringWithFormat:@"CarKit 会话请求 · serviceConnection.endpoint = %@", CWDescribeValue(endpoint)]);
                     } @catch (NSException *exception) { log(@"CarKit 会话请求 · endpoint 读取异常"); }
                 }
+                // XPC 对端接口侦察：协议名与方法清单是 carkitd 暴露的全部入口；
+                // service_startSessionWithHost:reply: 是守护进程侧的实现本身（“进门”）。
+                Protocol *remoteProtocol = NULL;
+                SEL interfaceSel = NSSelectorFromString(@"remoteObjectInterface");
+                if ([connection respondsToSelector:interfaceSel]) {
+                    @try {
+                        id remoteInterface = ((id (*)(id, SEL))objc_msgSend)(connection, interfaceSel);
+                        log([NSString stringWithFormat:@"CarKit XPC 接口 · remoteObjectInterface = %@", CWPointerDescribe(remoteInterface)]);
+                        SEL protocolSel = NSSelectorFromString(@"protocol");
+                        if (remoteInterface && [remoteInterface respondsToSelector:protocolSel]) {
+                            remoteProtocol = ((Protocol *(*)(id, SEL))objc_msgSend)(remoteInterface, protocolSel);
+                            if (remoteProtocol)
+                                log([NSString stringWithFormat:@"CarKit XPC 接口 · 远端协议 = %@", NSStringFromProtocol(remoteProtocol)]);
+                        }
+                    } @catch (NSException *exception) {
+                        log([NSString stringWithFormat:@"CarKit XPC 接口 · 读取异常 %@", exception.name]);
+                    }
+                } else {
+                    log(@"CarKit XPC 接口 · serviceConnection 不是 NSXPCConnection（无 remoteObjectInterface）");
+                }
+                if (remoteProtocol) {
+                    NSMutableArray<NSString *> *methodNames = [NSMutableArray array];
+                    unsigned int protocolMethodCount = 0;
+                    struct objc_method_description *methodDescs =
+                        protocol_copyMethodDescriptionList(remoteProtocol, YES, YES, &protocolMethodCount);
+                    if (!methodDescs || protocolMethodCount == 0) {
+                        if (methodDescs) free(methodDescs);
+                        methodDescs = protocol_copyMethodDescriptionList(remoteProtocol, NO, YES, &protocolMethodCount);
+                    }
+                    for (unsigned int i = 0; methodDescs && i < protocolMethodCount; i++)
+                        if (methodDescs[i].name) [methodNames addObject:NSStringFromSelector(methodDescs[i].name)];
+                    if (methodDescs) free(methodDescs);
+                    log([NSString stringWithFormat:@"CarKit XPC 接口 · 远端方法 %lu 个：%@",
+                        (unsigned long)methodNames.count, [methodNames componentsJoinedByString:@" "]]);
+                    SEL daemonSel = NSSelectorFromString(@"service_startSessionWithHost:reply:");
+                    struct objc_method_description daemonDesc =
+                        protocol_getMethodDescription(remoteProtocol, daemonSel, YES, YES);
+                    if (!daemonDesc.types)
+                        daemonDesc = protocol_getMethodDescription(remoteProtocol, daemonSel, NO, YES);
+                    if (!daemonDesc.types) {
+                        log(@"CarKit 守护进程调用 · 远端协议未声明 service_startSessionWithHost:reply:，跳过直连调用");
+                    } else {
+                        // reply 块形状无法从协议编码得知；按 (id,id) 声明且参数只看指针值，
+                        // 与按门铃回调同一纪律。定在 +27 秒（变体 4/5 之间），不抢 0x4302 的窗口。
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(27 * NSEC_PER_SEC)),
+                                       dispatch_get_main_queue(), ^{
+                            if (atomic_load(&CWCarKitCallbackSeen)) {
+                                log(@"CarKit 守护进程调用 · 已有按门铃回调，跳过直连");
+                                return;
+                            }
+                            @try {
+                                NSMethodSignature *daemonSignature = [NSMethodSignature signatureWithObjCTypes:daemonDesc.types];
+                                if (!daemonSignature || daemonSignature.numberOfArguments < 4) {
+                                    log(@"CarKit 守护进程调用 · 签名不可用，跳过");
+                                    return;
+                                }
+                                SEL proxySel = NSSelectorFromString(@"remoteObjectProxyWithErrorHandler:");
+                                id proxy = nil;
+                                if ([connection respondsToSelector:proxySel]) {
+                                    proxy = ((id (*)(id, SEL, id))objc_msgSend)(connection, proxySel, ^(id error) {
+                                        @try {
+                                            log([NSString stringWithFormat:@"CarKit 守护进程调用 · XPC 错误 %@",
+                                                [error isKindOfClass:NSError.class] ? CWDescribeValue(error) : CWPointerDescribe(error)]);
+                                        } @catch (NSException *exception) {
+                                            log(@"CarKit 守护进程调用 · XPC 错误（不可读）");
+                                        }
+                                    });
+                                }
+                                if (!proxy) {
+                                    log(@"CarKit 守护进程调用 · 取不到远端代理，跳过");
+                                    return;
+                                }
+                                NSInvocation *daemonInvocation = [NSInvocation invocationWithMethodSignature:daemonSignature];
+                                daemonInvocation.target = proxy;
+                                daemonInvocation.selector = daemonSel;
+                                id hostArgument = host;
+                                [daemonInvocation setArgument:&hostArgument atIndex:2];
+                                void (^daemonReply)(id, id) = ^(id first, id second) {
+                                    log([NSString stringWithFormat:@"CarKit 守护进程回复 · 第1参 %@，第2参 %@",
+                                        CWPointerDescribe(first), CWPointerDescribe(second)]);
+                                };
+                                [daemonInvocation setArgument:&daemonReply atIndex:3];
+                                [daemonInvocation invoke];
+                                log(@"CarKit 守护进程调用 · service_startSessionWithHost:reply: 已直连发出（reply 形状未知，参数只按指针分类）");
+                            } @catch (NSException *exception) {
+                                log([NSString stringWithFormat:@"CarKit 守护进程调用 · 异常 %@：%@", exception.name, exception.reason]);
+                            }
+                        });
+                    }
+                }
             } @catch (NSException *exception) {
                 log([NSString stringWithFormat:@"CarKit 会话请求 · serviceConnection 异常 %@", exception.name]);
             }
@@ -1501,6 +1591,103 @@ static NSData *CWPublicKeyFromBundledLeaf(void) {
     } @catch (NSException *exception) {
         return [NSString stringWithFormat:@"读取异常 %@", exception.name];
     }
+}
+// initForCarPlayShell 是 CarPlay 外壳（车载屏幕侧系统进程）内部建 status 的入口。
+// 用系统自己的初始化方式再问一次 currentSession：普通 init 是壳外视角，两者都 nil
+// 才说明会话对象真的不存在，而不是“我们没看对地方”。
++ (void)logCarPlayShellProbe:(void (^)(NSString *))log {
+    if (!log) return;
+    @try {
+        dlopen("/System/Library/PrivateFrameworks/CarKit.framework/CarKit", RTLD_LAZY);
+        Class cls = NSClassFromString(@"CARSessionStatus");
+        if (!cls) { log(@"CarPlay Shell 探针 · CARSessionStatus 类缺失"); return; }
+        SEL shellSel = NSSelectorFromString(@"initForCarPlayShell");
+        if (![cls instancesRespondToSelector:shellSel]) {
+            log(@"CarPlay Shell 探针 · initForCarPlayShell 不存在，跳过");
+            return;
+        }
+        id status = ((id (*)(id, SEL))objc_msgSend)((id)[cls alloc], shellSel);
+        log([NSString stringWithFormat:@"CarPlay Shell 探针 · initForCarPlayShell 返回 %@", CWPointerDescribe(status)]);
+        if (!status) return;
+        SEL currentSel = NSSelectorFromString(@"currentSession");
+        if (![status respondsToSelector:currentSel]) {
+            log(@"CarPlay Shell 探针 · currentSession 不可读");
+            return;
+        }
+        id session = ((id (*)(id, SEL))objc_msgSend)(status, currentSel);
+        log([NSString stringWithFormat:@"CarPlay Shell 探针 · currentSession = %@", CWDescribeValue(session)]);
+    } @catch (NSException *exception) {
+        log([NSString stringWithFormat:@"CarPlay Shell 探针 · 异常 %@：%@", exception.name, exception.reason]);
+    }
+}
+// 配对车辆 = carkitd 对“哪些车被允许发起 CarPlay”的持久记录。空表说明本机从未完成
+// 过配对（这正是同机自连要先过的资格关）；有记录则给出真实对端长什么样。
++ (void)logPairedVehicles:(void (^)(NSString *))log {
+    if (!log) return;
+    @try {
+        dlopen("/System/Library/PrivateFrameworks/CarKit.framework/CarKit", RTLD_LAZY);
+        Class cls = NSClassFromString(@"CRPairedVehicleManager");
+        if (!cls) {
+            log(@"配对车辆 · CRPairedVehicleManager 类缺失");
+        } else {
+            id manager = [[cls alloc] init];
+            if (!manager) {
+                log(@"配对车辆 · CRPairedVehicleManager init 返回 nil");
+            } else {
+                BOOL readAny = NO;
+                for (NSString *getter in @[@"allVehicles", @"pairedVehicles", @"vehicles"]) {
+                    SEL sel = NSSelectorFromString(getter);
+                    if (![manager respondsToSelector:sel]) continue;
+                    @try {
+                        id value = ((id (*)(id, SEL))objc_msgSend)(manager, sel);
+                        readAny = YES;
+                        if ([value isKindOfClass:NSArray.class]) {
+                            NSArray *vehicles = value;
+                            NSMutableString *head = [NSMutableString string];
+                            NSUInteger limit = MIN(vehicles.count, (NSUInteger)3);
+                            for (NSUInteger i = 0; i < limit; i++)
+                                [head appendFormat:@"%@%@", i ? @" " : @"", CWDescribeValue(vehicles[i])];
+                            log([NSString stringWithFormat:@"配对车辆 · %@ = %lu 辆 %@",
+                                getter, (unsigned long)vehicles.count, head]);
+                        } else {
+                            log([NSString stringWithFormat:@"配对车辆 · %@ = %@", getter, CWDescribeValue(value)]);
+                        }
+                    } @catch (NSException *exception) {
+                        log([NSString stringWithFormat:@"配对车辆 · %@ 读取异常 %@", getter, exception.name]);
+                    }
+                }
+                if (!readAny) log(@"配对车辆 · 三个 getter 均不可用");
+            }
+        }
+    } @catch (NSException *exception) {
+        log([NSString stringWithFormat:@"配对车辆 · 异常 %@：%@", exception.name, exception.reason]);
+    }
+    // 落盘证据：carkitd 的配对状态在 Preferences 与 Library/CarKit 目录里。
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    for (NSString *path in @[@"/var/mobile/Library/Preferences/com.apple.CarKit.plist",
+                             @"/var/mobile/Library/Preferences/com.apple.carkitd.plist"]) {
+        if (![fileManager fileExistsAtPath:path]) {
+            log([NSString stringWithFormat:@"配对车辆 · %@ 不存在", path.lastPathComponent]);
+            continue;
+        }
+        NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:path];
+        if (![plist isKindOfClass:NSDictionary.class]) {
+            log([NSString stringWithFormat:@"配对车辆 · %@ 无法解析", path.lastPathComponent]);
+            continue;
+        }
+        NSMutableString *keys = [NSMutableString string];
+        for (id key in plist.allKeys) {
+            if (keys.length > 160) break;
+            if (keys.length > 0) [keys appendString:@" "];
+            [keys appendFormat:@"%@", key];
+        }
+        log([NSString stringWithFormat:@"配对车辆 · %@ 键：%@", path.lastPathComponent, keys]);
+    }
+    NSString *directory = @"/var/mobile/Library/CarKit";
+    NSArray<NSString *> *entries = [fileManager contentsOfDirectoryAtPath:directory error:NULL];
+    log([NSString stringWithFormat:@"配对车辆 · %@ %@", directory, entries
+        ? [NSString stringWithFormat:@"%lu 项：%@", (unsigned long)entries.count, [entries componentsJoinedByString:@" "]]
+        : @"不存在或不可读"]);
 }
 - (void)reportDiag:(NSString *)text {
     void (^block)(NSString *) = self.onDiagnostic;

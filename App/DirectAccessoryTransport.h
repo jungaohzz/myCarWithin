@@ -74,6 +74,10 @@ void CWCrashBreadcrumb(const char *crumb);
 /// SecStaticCode, once per process. What the daemons hold hints at what client
 /// requirements they may enforce.
 + (void)logDaemonEntitlements:(void (^)(NSString *message))log;
+/// CARSessionStatus via initForCarPlayShell: the shell's own entry, plus currentSession.
++ (void)logCarPlayShellProbe:(void (^)(NSString *message))log;
+/// CRPairedVehicleManager vehicles + carkitd pairing state on disk (Preferences, Library/CarKit).
++ (void)logPairedVehicles:(void (^)(NSString *message))log;
 /// Kernel process list via libproc. The ps/launchctl binaries are absent on iOS,
 /// so this is the only way to see whether iapd/carplay-like processes run at all.
 + (NSString *)processListSummary;
