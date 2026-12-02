@@ -1048,6 +1048,7 @@ static BOOL CWReadNumericProperty(id target, NSString *getter, long long *out) {
     return YES;
 }
 static atomic_bool CWCarKitCallbackSeen = false;
+static atomic_bool CWCarKitStatusUnavailable = false;
 static BOOL CWSetObjectProperty(id target, NSString *setter, id value) {
     SEL sel = NSSelectorFromString(setter);
     if (![target respondsToSelector:sel]) return NO;
@@ -1266,21 +1267,26 @@ static NSData *CWPublicKeyFromBundledLeaf(void) {
 // 一个 CarPlay 会话对象（哪怕还没出画面）；始终 nil = carkitd 没接请求。
 + (void)logCarKitSessionStatus:(NSString *)tag log:(void (^)(NSString *))log {
     if (!log) return;
+    // 每秒轮询时结构性失败只记一次，避免 45 行同样的“类缺失”刷屏。
+    if (atomic_load(&CWCarKitStatusUnavailable)) return;
     @try {
         dlopen("/System/Library/PrivateFrameworks/CarKit.framework/CarKit", RTLD_LAZY);
         Class cls = NSClassFromString(@"CARSessionStatus");
         if (!cls) {
-            log([NSString stringWithFormat:@"CarKit 会话状态 · %@：CARSessionStatus 类缺失", tag]);
+            if (!atomic_exchange(&CWCarKitStatusUnavailable, true))
+                log([NSString stringWithFormat:@"CarKit 会话状态 · %@：CARSessionStatus 类缺失（后续轮询不再记录）", tag]);
             return;
         }
         id status = [[cls alloc] init];
         if (!status) {
-            log([NSString stringWithFormat:@"CarKit 会话状态 · %@：init 返回 nil", tag]);
+            if (!atomic_exchange(&CWCarKitStatusUnavailable, true))
+                log([NSString stringWithFormat:@"CarKit 会话状态 · %@：init 返回 nil（后续轮询不再记录）", tag]);
             return;
         }
         SEL currentSel = NSSelectorFromString(@"currentSession");
         if (![status respondsToSelector:currentSel]) {
-            log([NSString stringWithFormat:@"CarKit 会话状态 · %@：currentSession 不可用", tag]);
+            if (!atomic_exchange(&CWCarKitStatusUnavailable, true))
+                log([NSString stringWithFormat:@"CarKit 会话状态 · %@：currentSession 不可用（后续轮询不再记录）", tag]);
             return;
         }
         id session = ((id (*)(id, SEL))objc_msgSend)(status, currentSel);

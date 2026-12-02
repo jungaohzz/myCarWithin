@@ -47,6 +47,9 @@ final class SameDeviceProbe {
     /// 0x4300 到达后调用 CarKit 自己的会话请求 API（CARSessionRequestClient）。
     private var experimentCarKitRequest = true
     private var carKitRequestTried = false
+    /// 按门铃后的每秒 currentSession 轮询：3 个采样点会漏掉短暂出现的会话对象，
+    /// 每秒读一次（廉价 objc 调用）才有完整时间线。
+    private var sessionStatusTimer: DispatchSourceTimer?
     /// TCP 套接字表轮询的上次记录数。-2 表示还没采过基线。
     private var socketRecordsLast: Int = -2
     var onLog: ((String) -> Void)?
@@ -163,6 +166,7 @@ final class SameDeviceProbe {
         cwCrumb("本机CarPlay·停止")
         active = false; generation = UUID(); transport.stop(); transport.onData = nil; parser = IAP2Parser()
         heartbeatTimer?.cancel(); heartbeatTimer = nil
+        sessionStatusTimer?.cancel(); sessionStatusTimer = nil
         identity = nil; configuration = nil; messageBytes = Data(); sequence = 0x10; acknowledgement = 0
         session = 1; lastPayloadSequence = nil; linked = false; authenticated = false; identified = false; requested = false; controlConnected = false
         carKitRequestTried = false
@@ -465,16 +469,30 @@ final class SameDeviceProbe {
                         self?.onLog?(message)
                     }
                 }
-                // 按门铃后的系统侧回读：会话对象出现与否是“门开没开”的直接证据。
+                // 按门铃后的系统侧回读：会话对象出现/消失的秒级时刻是“门开没开”
+                // 的最直接证据。3 个固定采样点会漏掉瞬时出现又消失的会话，改每秒轮询，
+                // 45 秒窗口对齐会话超时；结构性失败在 ObjC 侧只记一次。
                 let run = generation
-                for (delay, tag) in [(3.0, "按门铃后 3 秒"), (10.0, "按门铃后 10 秒"), (22.0, "按门铃后 22 秒")] {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                        guard let self, self.active, self.generation == run else { return }
-                        DirectAccessoryTransport.logCarKitSessionStatus(tag) { [weak self] message in
-                            DispatchQueue.main.async { self?.onLog?(message) }
-                        }
+                sessionStatusTimer?.cancel()
+                let timer = DispatchSource.makeTimerSource(queue: .main)
+                timer.schedule(deadline: .now(), repeating: 1)
+                var tick = 0
+                timer.setEventHandler { [weak self] in
+                    guard let self, self.active, self.generation == run else {
+                        timer.cancel()
+                        return
+                    }
+                    tick += 1
+                    DirectAccessoryTransport.logCarKitSessionStatus("门铃后第 \(tick) 秒") { [weak self] message in
+                        DispatchQueue.main.async { self?.onLog?(message) }
+                    }
+                    if tick >= 45 {
+                        timer.cancel()
+                        if self.sessionStatusTimer === timer { self.sessionStatusTimer = nil }
                     }
                 }
+                sessionStatusTimer = timer
+                timer.resume()
             }
             if !requested {
                 // 0x4301 被系统受理后属性表是否变化，是“谁消费了启动请求”的直接证据。
