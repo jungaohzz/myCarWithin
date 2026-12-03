@@ -1234,7 +1234,7 @@ static void CWDumpHostArchive(id host, NSString *label, void (^log)(NSString *))
         [invocation invoke];
         [archiver finishEncoding];
         // 归档 plist 顶层是 plist 字典，直接解析键名，二进制不猜。
-        NSDictionary *plist = [NSPropertyListSerialization propertyWithData:payload
+        NSDictionary *plist = [NSPropertyListSerialization propertyListWithData:payload
             options:NSPropertyListImmutable format:NULL error:NULL];
         if ([plist isKindOfClass:NSDictionary.class]) {
             NSMutableString *keys = [NSMutableString string];
@@ -1256,7 +1256,7 @@ static void CWDumpHostArchive(id host, NSString *label, void (^log)(NSString *))
                         [item isKindOfClass:NSString.class]
                             ? [NSString stringWithFormat:@"\"%@\"", [(NSString *)item length] > 24
                                 ? [[(NSString *)item substringToIndex:24] stringByAppendingString:@"…"] : item]
-                            : NSStringFromClass(item.class)];
+                            : NSStringFromClass([item class])];
                 }
                 log([NSString stringWithFormat:@"CarKit host 归档 · %@ $objects %lu 项：%@", label, (unsigned long)array.count, valueTypes]);
             }
@@ -1359,7 +1359,7 @@ static void CWDumpHostArchive(id host, NSString *label, void (^log)(NSString *))
         // 统一的连接监听安装：每次实验的连接都装，堵上变体 4 的观察盲区。
         void (^installConnectionWatchers)(id, NSString *) = ^(id connection, NSString *label) {
             if (![connection isKindOfClass:NSXPCConnection.class]) {
-                log([NSString stringWithFormat:@"CarKit 连接事件 · %@：连接不是 NSXPCConnection（%@），装不了监听", label, NSStringFromClass(connection.class)]);
+                log([NSString stringWithFormat:@"CarKit 连接事件 · %@：连接不是 NSXPCConnection（%@），装不了监听", label, NSStringFromClass([connection class])]);
                 return;
             }
             NSXPCConnection *xpc = connection;
