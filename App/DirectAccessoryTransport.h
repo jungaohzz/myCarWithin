@@ -107,6 +107,20 @@ void CWCrashBreadcrumb(const char *crumb);
 + (NSString *)udpSocketTableSummary;
 /// Keychain items in the accessory-related access groups (attributes only).
 + (NSString *)keychainSummary;
+/// E7: data bodies of the apple-isc-keychain identity items (length + first 32
+/// bytes hex), plus an equality comparison between ours and the reference PoC's
+/// identity — same blob means shared identity material, different means each
+/// app registered its own.
++ (NSString *)keychainIdentityDump;
+/// E6: read-only ACCCarPlay oracles (isCarPlayPairedWithCertSerial: etc.) called
+/// with the bundled leaf cert serial, plus a dump of com.apple.carplay.plist
+/// pairings — separates "eligibility refused" from "message never reached the
+/// decision layer" after the silent 0x4301.
++ (void)logACCCarPlayOracles:(void (^)(NSString *message))log;
+/// E9: code-signing entitlements of the reference PoC (SameDeviceCarPlayPoC)
+/// located under /var/containers/Bundle/Application — the entitlement diff
+/// against ours is the candidate admission key.
++ (void)logReferencePoCEntitlements:(void (^)(NSString *message))log;
 /// Create and destroy connections with types 0–5 to map which types this
 /// CoreAccessories build accepts; the accepted type decides how sessions see us.
 - (void)sweepConnectionTypes;

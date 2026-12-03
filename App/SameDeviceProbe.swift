@@ -466,6 +466,14 @@ final class SameDeviceProbe {
                 DirectAccessoryTransport.logDaemonEntitlements { [weak self] message in
                     DispatchQueue.main.async { self?.onLog?(message) }
                 }
+                // E6 只读预言机 + E9 参考 PoC 权利对比：资格判定是"消息没人应答"之外
+                // 独立可问的一条线，ACCCarPlayService 常驻进程直答。
+                DirectAccessoryTransport.logACCCarPlayOracles { [weak self] message in
+                    DispatchQueue.main.async { self?.onLog?(message) }
+                }
+                DirectAccessoryTransport.logReferencePoCEntitlements { [weak self] message in
+                    DispatchQueue.main.async { self?.onLog?(message) }
+                }
                 DirectAccessoryTransport.attemptCarKitSessionRequest(
                     withDisplayName: configuration.name, deviceID: configuration.deviceID,
                     port: UInt(configuration.port)) { [weak self] message in

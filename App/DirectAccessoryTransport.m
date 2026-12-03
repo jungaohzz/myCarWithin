@@ -853,6 +853,69 @@ static NSString *ReadRemoteString(mach_port_t task, uint64_t address, size_t lim
     }
     return out;
 }
+// E7：apple-isc-keychain 三条身份项的数据本体（上一版只读属性）。参考 PoC 把自己的
+// 身份写进了 com.hanlinzhou...tailing.identity.v1，与 local.tds.carkit.airplay/identity
+// 读出来对比——相同=同源身份材料，不同=各自注册的身份；配对存档认哪个，序列号就是
+// 哪个。只打长度+前 32 字节 hex，完整身份材料不进日志。
++ (NSString *)keychainIdentityDump {
+    CWCrashBreadcrumb("探针·钥匙串身份数据");
+    NSMutableString *out = [NSMutableString string];
+    NSArray<NSString *> *services = @[
+        @"local.tds.carkit.airplay",
+        @"com.hanlinzhou.SameDeviceCarPlayPoC.tailing.identity.v1",
+        @"local.tds.carkit.wifi",
+    ];
+    NSMutableDictionary<NSString *, NSData *> *identityData = [NSMutableDictionary dictionary];
+    for (NSString *service in services) {
+        @try {
+            NSDictionary *query = @{
+                (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+                (__bridge id)kSecAttrAccessGroup: @"apple-isc-keychain",
+                (__bridge id)kSecAttrService: service,
+                (__bridge id)kSecReturnAttributes: @YES,
+                (__bridge id)kSecReturnData: @YES,
+                (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitAll,
+            };
+            CFTypeRef result = NULL;
+            OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+            if (status != errSecSuccess || !result) {
+                [out appendFormat:@"%@：状态 %d；", service, (int)status];
+                continue;
+            }
+            NSArray *items = nil;
+            if ([(__bridge id)result isKindOfClass:NSArray.class]) items = (__bridge_transfer NSArray *)result;
+            else items = @[(__bridge_transfer id)result];
+            for (NSDictionary *item in items) {
+                if (![item isKindOfClass:NSDictionary.class]) continue;
+                NSString *account = item[(__bridge id)kSecAttrAccount] ?: @"-";
+                NSData *data = item[(__bridge id)kSecValueData];
+                if (!data) {
+                    [out appendFormat:@"%@/%@：属性可读但数据缺失；", service, account];
+                    continue;
+                }
+                NSMutableString *hex = [NSMutableString string];
+                const uint8_t *bytes = data.bytes;
+                for (NSUInteger i = 0; i < data.length && i < 32; i++) [hex appendFormat:@"%02x", bytes[i]];
+                [out appendFormat:@"%@/%@：%lu 字节，前 32 字节 %@；", service, account,
+                    (unsigned long)data.length, hex];
+                if ([account isEqualToString:@"identity"]) identityData[service] = data;
+            }
+        } @catch (NSException *exception) {
+            [out appendFormat:@"%@：异常 %@；", service, exception.name];
+        }
+    }
+    if (identityData.count == 2) {
+        NSArray *keys = [identityData.allKeys sortedArrayUsingSelector:@selector(compare:)];
+        NSData *first = identityData[keys[0]];
+        NSData *second = identityData[keys[1]];
+        [out appendFormat:@"身份数据对比：%@ 与 %@ %@（%lu vs %lu 字节）；", keys[0], keys[1],
+            [first isEqual:second] ? @"完全相同（同源身份）" : @"不同（各自的身份材料）",
+            (unsigned long)first.length, (unsigned long)second.length];
+    } else {
+        [out appendFormat:@"身份数据对比：identity 项只读到 %lu 条，无法对比；", (unsigned long)identityData.count];
+    }
+    return out;
+}
 - (void)sweepConnectionTypes {
     Class cls = ACCClientClass();
     if (!cls || !HasMethod(cls, @"sharedClient", 0)) {
@@ -1266,6 +1329,259 @@ static void CWDumpHostArchive(id host, NSString *label, void (^log)(NSString *))
         }
     } @catch (NSException *exception) {
         log([NSString stringWithFormat:@"CarKit host 归档 · %@：异常 %@：%@", label, exception.name, exception.reason]);
+    }
+}
+// ---- E6：ACCCarPlay 预言机（只读资格查询） ----
+// ACCCarPlay 三个 reply 方法是系统侧资格判定的只读预言机：isCarPlayPairedWithCertSerial:
+// 问答"本配件证书序列号是否已配对"、isWirelessCarPlayAllowed…问答"是否允许无线"。
+// 0x4301 全静默只证明"没人应答"，无法区分资格被拒和消息没到判定层；预言机的
+// 答复（或错误）补上这一环。ACCCarPlayService(pid 713) 常驻运行，连接自建。
+// DER 长度字节：短格式单字节，长格式 0x81/0x82 后跟长度字节数。
+static NSUInteger CWDerReadLength(const uint8_t **cursor, const uint8_t *end) {
+    if (*cursor >= end) return 0;
+    uint8_t first = *(*cursor)++;
+    if (first < 0x80) return first;
+    NSUInteger count = first & 0x7F;
+    if (count == 0 || count > 4 || (NSUInteger)(end - *cursor) < count) { *cursor = end; return 0; }
+    NSUInteger value = 0;
+    for (NSUInteger i = 0; i < count; i++) value = (value << 8) | *(*cursor)++;
+    return value;
+}
+// 从随包 leaf.cer 解析证书序列号（DER：SEQ{ tbs SEQ{ [0]版本可选, INTEGER序列号, … } }）。
+// isCarPlayPairedWithCertSerial: 的入参就是它——系统按配件证书序列号记配对。
+static NSString *CWCertSerialHexFromBundledLeaf(void) {
+    NSString *path = [[NSBundle mainBundle] pathForResource:@"leaf" ofType:@"cer"];
+    if (!path) return nil;
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    if (!data || data.length < 16) return nil;
+    const uint8_t *cursor = data.bytes;
+    const uint8_t *end = cursor + data.length;
+    if (*cursor++ != 0x30) return nil;
+    (void)CWDerReadLength(&cursor, end);
+    if (cursor >= end || *cursor++ != 0x30) return nil;
+    (void)CWDerReadLength(&cursor, end);
+    if (cursor < end && *cursor == 0xA0) {
+        cursor++;
+        NSUInteger versionLength = CWDerReadLength(&cursor, end);
+        cursor += versionLength;
+    }
+    if (cursor >= end || *cursor++ != 0x02) return nil;
+    NSUInteger serialLength = CWDerReadLength(&cursor, end);
+    if (serialLength == 0 || (NSUInteger)(end - cursor) < serialLength) return nil;
+    const uint8_t *serial = cursor;
+    while (serialLength > 1 && serial[0] == 0) { serial++; serialLength--; }
+    NSMutableString *hex = [NSMutableString stringWithCapacity:serialLength * 2];
+    for (NSUInteger i = 0; i < serialLength; i++) [hex appendFormat:@"%02x", serial[i]];
+    return hex;
+}
+// plist 容器值（字典/数组）的 description 截断；其他类型走 CWDescribeValue。
+static NSString *CWDumpPlistValue(id value, NSUInteger limit) {
+    if (![value isKindOfClass:NSDictionary.class] && ![value isKindOfClass:NSArray.class])
+        return CWDescribeValue(value);
+    @try {
+        NSString *text = [value description];
+        return text.length > limit ? [[text substringToIndex:limit] stringByAppendingString:@"…"] : text;
+    } @catch (NSException *exception) {
+        return @"容器不可读";
+    }
+}
++ (void)logACCCarPlayOracles:(void (^)(NSString *))log {
+    if (!log) return;
+    CWCrashBreadcrumb("CarKit·E6预言机");
+    @try {
+        [[NSBundle bundleWithPath:@"/System/Library/PrivateFrameworks/CoreAccessories.framework"] load];
+        // (a) 判定数据本体：com.apple.carplay.plist 的 pairings 是预言机背后的
+        // 配对存档。空/缺 = 本机从未有配件完成 CarPlay 配对（同机自连的资格关）。
+        NSDictionary *carplayPrefs = [NSDictionary dictionaryWithContentsOfFile:
+            @"/var/mobile/Library/Preferences/com.apple.carplay.plist"];
+        id pairings = carplayPrefs ? carplayPrefs[@"pairings"] : nil;
+        id unpaired = carplayPrefs ? carplayPrefs[@"unpairedVehicleStorage"] : nil;
+        log([NSString stringWithFormat:@"E6 预言机 · carplay.plist pairings = %@｜unpairedVehicleStorage = %@",
+            pairings ? CWDumpPlistValue(pairings, 500) : @"（键不存在）",
+            unpaired ? CWDumpPlistValue(unpaired, 200) : @"（键不存在）"]);
+        Class carPlayClass = NSClassFromString(@"ACCCarPlay");
+        if (!carPlayClass) { log(@"E6 预言机 · ACCCarPlay 类缺失（CoreAccessories 未加载？）"); return; }
+        // (b) 服务名 = XPCService 的 CFBundleIdentifier（launchd 按需激活）。
+        NSDictionary *serviceInfo = [NSDictionary dictionaryWithContentsOfFile:
+            @"/System/Library/PrivateFrameworks/CoreAccessories.framework/XPCServices/ACCCarPlayService.xpc/Info.plist"];
+        NSString *serviceName = serviceInfo[@"CFBundleIdentifier"];
+        log([NSString stringWithFormat:@"E6 预言机 · ACCCarPlayService 服务名 = %@", serviceName ?: @"（Info.plist 不可读）"]);
+        // (c) 实例化：方法表里是 _init（私有初始化器）而非 init。
+        id carPlay = nil;
+        SEL privateInit = NSSelectorFromString(@"_init");
+        if ([carPlayClass instancesRespondToSelector:privateInit])
+            carPlay = ((id (*)(id, SEL))objc_msgSend)((id)[carPlayClass alloc], privateInit);
+        else
+            carPlay = [[carPlayClass alloc] init];
+        if (!carPlay) { log(@"E6 预言机 · ACCCarPlay 实例化失败"); return; }
+        SEL getter = NSSelectorFromString(@"xpcConnection");
+        id existingConnection = [carPlay respondsToSelector:getter]
+            ? ((id (*)(id, SEL))objc_msgSend)(carPlay, getter) : nil;
+        log([NSString stringWithFormat:@"E6 预言机 · ACCCarPlay 实例 %@ 自带 xpcConnection = %@",
+            NSStringFromClass(carPlayClass), CWPointerDescribe(existingConnection)]);
+        if (!existingConnection && serviceName.length > 0) {
+            NSXPCConnection *connection = [[NSXPCConnection alloc] initWithServiceName:serviceName];
+            connection.invalidationHandler = ^{ log(@"E6 预言机 · ACCCarPlayService 连接失效（对端拒绝或关闭）"); };
+            connection.interruptionHandler = ^{ log(@"E6 预言机 · ACCCarPlayService 连接中断"); };
+            [connection resume];
+            SEL setter = NSSelectorFromString(@"setXpcConnection:");
+            if ([carPlay respondsToSelector:setter]) {
+                ((void (*)(id, SEL, id))objc_msgSend)(carPlay, setter, connection);
+                log(@"E6 预言机 · 已自建 NSXPCConnection 并 setXpcConnection:（invalidation/interruption 已监听）");
+            } else {
+                log(@"E6 预言机 · setXpcConnection: 不存在，仅保持连接观察");
+            }
+        }
+        // (d) 只读预言机三连：签名先打证据，参数类型按编码自适应（NSString/整型），
+        // reply 按指针两参纪律（0x0/0x1 即 BOOL，堆指针打类名）。
+        NSString *serialHex = CWCertSerialHexFromBundledLeaf();
+        log([NSString stringWithFormat:@"E6 预言机 · 随包 leaf.cer 证书序列号 = %@", serialHex ?: @"（取不到，无法调预言机）"]);
+        if (!serialHex.length) return;
+        NSArray<NSString *> *oracleSelectors = @[
+            @"isCarPlayPairedWithCertSerial:withReply:",
+            @"isWirelessCarPlayAllowedForCertSerial:withReply:",
+            @"carPlayAppLinksStateForCertSerial:withReply:",
+        ];
+        for (NSString *selectorName in oracleSelectors) {
+            SEL sel = NSSelectorFromString(selectorName);
+            if (![carPlay respondsToSelector:sel]) {
+                log([NSString stringWithFormat:@"E6 预言机 · %@：实例不响应，跳过", selectorName]);
+                continue;
+            }
+            NSMethodSignature *signature = [carPlay instanceMethodSignatureForSelector:sel];
+            if (!signature || signature.numberOfArguments < 4) {
+                log([NSString stringWithFormat:@"E6 预言机 · %@：签名不可用（参数 %lu）",
+                    selectorName, (unsigned long)(signature ? signature.numberOfArguments : 0)]);
+                continue;
+            }
+            NSMutableString *types = [NSMutableString string];
+            for (NSUInteger i = 0; i < signature.numberOfArguments; i++)
+                [types appendFormat:@"%@ ", [NSString stringWithUTF8String:[signature getArgumentTypeAtIndex:i]] ?: @"?"];
+            log([NSString stringWithFormat:@"E6 预言机 · %@ 编码：[%@]返回 %@",
+                selectorName, types, [NSString stringWithUTF8String:signature.methodReturnType ?: @"?"]]);
+            NSInvocation *invocation = [NSInvocation invocationWithMethodSignature:signature];
+            invocation.target = carPlay;
+            invocation.selector = sel;
+            const char *argumentType = [signature getArgumentTypeAtIndex:2];
+            BOOL argumentSet = NO;
+            if (argumentType && argumentType[0] == '@') {
+                id serialArgument = serialHex;
+                [invocation setArgument:&serialArgument atIndex:2];
+                argumentSet = YES;
+            } else if (argumentType && (argumentType[0] == 'q' || argumentType[0] == 'Q')) {
+                unsigned long long serialValue = strtoull(serialHex.UTF8String, NULL, 16);
+                [invocation setArgument:&serialValue atIndex:2];
+                argumentSet = YES;
+                log([NSString stringWithFormat:@"E6 预言机 · %@ 参数是整型，序列号按 16 进制传 %llu", selectorName, serialValue]);
+            } else if (argumentType && (argumentType[0] == 'i' || argumentType[0] == 'I'
+                || argumentType[0] == 'l' || argumentType[0] == 'L') && argumentType[1] == 0) {
+                unsigned int serialValue = (unsigned int)strtoul(serialHex.UTF8String, NULL, 16);
+                [invocation setArgument:&serialValue atIndex:2];
+                argumentSet = YES;
+                log([NSString stringWithFormat:@"E6 预言机 · %@ 参数是 32 位整型，序列号按 16 进制传 %u", selectorName, serialValue]);
+            }
+            if (!argumentSet) {
+                log([NSString stringWithFormat:@"E6 预言机 · %@ 参数类型 %@ 不支持，跳过", selectorName,
+                    argumentType ? @(argumentType) : @"?"]);
+                continue;
+            }
+            void (^reply)(id, id) = ^(id first, id second) {
+                log([NSString stringWithFormat:@"E6 预言机回复 · %@：第1参 %@，第2参 %@",
+                    selectorName, CWPointerDescribe(first), CWPointerDescribe(second)]);
+            };
+            [invocation setArgument:&reply atIndex:3];
+            [invocation retainArguments];
+            @try {
+                [invocation invoke];
+                log([NSString stringWithFormat:@"E6 预言机 · %@ 已发出（回复异步到达）", selectorName]);
+            } @catch (NSException *exception) {
+                log([NSString stringWithFormat:@"E6 预言机 · %@ 异常 %@：%@", selectorName, exception.name, exception.reason]);
+            }
+        }
+        // carPlayStartSessionForConnectionID:properties: 是写动作且 connectionID
+        // 未知，本轮不调——先看三个只读 oracle 的答复再决定。
+    } @catch (NSException *exception) {
+        log([NSString stringWithFormat:@"E6 预言机 · 异常 %@：%@", exception.name, exception.reason]);
+    }
+}
+// ---- E9：参考 PoC 的 entitlements 对比 ----
+// com.hanlinzhou.SameDeviceCarPlayPoC 在本机做成过同机 CarPlay（keychain 里留着
+// 它的 identity）。找到它的 .app 读签名权利，差集就是候选准入钥匙（本进程 com.apple
+// .carplay keychain 组报 -34018，PoC 若持有相关权利即是直接线索）。
++ (void)logReferencePoCEntitlements:(void (^)(NSString *))log {
+    if (!log) return;
+    CWCrashBreadcrumb("CarKit·参考PoC权利");
+    @try {
+        NSFileManager *manager = [NSFileManager defaultManager];
+        NSString *root = @"/var/containers/Bundle/Application";
+        NSString *appPath = nil;
+        // 第一轮按目录名匹配（.app 目录名通常等于 bundle 名）。
+        for (NSString *group in [manager contentsOfDirectoryAtPath:root error:NULL] ?: @[]) {
+            NSString *groupPath = [root stringByAppendingPathComponent:group];
+            for (NSString *entry in [manager contentsOfDirectoryAtPath:groupPath error:NULL] ?: @[]) {
+                if (![entry hasSuffix:@".app"]) continue;
+                if ([entry.lowercaseString containsString:@"samedevicecarplaypoc"]) {
+                    appPath = [groupPath stringByAppendingPathComponent:entry];
+                    break;
+                }
+            }
+            if (appPath) break;
+        }
+        // 第二轮读 Info.plist 按 bundle ID 匹配（目录名不标准时）。
+        if (!appPath) {
+            for (NSString *group in [manager contentsOfDirectoryAtPath:root error:NULL] ?: @[]) {
+                NSString *groupPath = [root stringByAppendingPathComponent:group];
+                for (NSString *entry in [manager contentsOfDirectoryAtPath:groupPath error:NULL] ?: @[]) {
+                    if (![entry hasSuffix:@".app"]) continue;
+                    NSString *candidate = [groupPath stringByAppendingPathComponent:entry];
+                    NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:
+                        [candidate stringByAppendingPathComponent:@"Info.plist"]];
+                    NSString *bundleID = info[@"CFBundleIdentifier"];
+                    if (bundleID && [bundleID.lowercaseString containsString:@"samedevicecarplaypoc"]) {
+                        appPath = candidate;
+                        break;
+                    }
+                }
+                if (appPath) break;
+            }
+        }
+        if (!appPath) { log(@"参考 PoC · /var/containers/Bundle/Application 下没找到 SameDeviceCarPlayPoC 的 .app"); return; }
+        log([NSString stringWithFormat:@"参考 PoC · 找到 App 包 %@", appPath]);
+        void *security = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY);
+        typedef OSStatus (*CWStaticCodeCreateFn)(CFURLRef, uint32_t, void **);
+        typedef OSStatus (*CWSigningInfoFn)(void *, uint32_t, CFDictionaryRef *);
+        CWStaticCodeCreateFn create = security ? (CWStaticCodeCreateFn)dlsym(security, "SecStaticCodeCreateWithPath") : NULL;
+        CWSigningInfoFn copyInfo = security ? (CWSigningInfoFn)dlsym(security, "SecCodeCopySigningInformation") : NULL;
+        if (!create || !copyInfo) { log(@"参考 PoC · SecCode 符号不可用"); return; }
+        void *code = NULL;
+        OSStatus status = create((__bridge CFURLRef)[NSURL fileURLWithPath:appPath], 0, &code);
+        if (status != 0 || !code) { log([NSString stringWithFormat:@"参考 PoC · SecStaticCode 失败 %d", (int)status]); return; }
+        CFDictionaryRef info = NULL;
+        status = copyInfo(code, 2 /* kSecCSSigningInformation */, &info);
+        if (status != 0 || !info) {
+            log([NSString stringWithFormat:@"参考 PoC · 签名信息失败 %d", (int)status]);
+            CFRelease(code);
+            return;
+        }
+        NSDictionary *dict = (__bridge_transfer NSDictionary *)info;
+        NSMutableString *summary = [NSMutableString string];
+        for (id key in dict) {
+            id value = dict[key];
+            if (![value isKindOfClass:NSDictionary.class]) continue;
+            NSArray *innerKeys = [(NSDictionary *)value allKeys];
+            NSMutableString *joined = [NSMutableString string];
+            for (id inner in innerKeys) {
+                if (joined.length > 0) [joined appendString:@" "];
+                [joined appendFormat:@"%@", inner];
+                if (joined.length > 600) break;
+            }
+            [summary appendFormat:@"%@@[%@] ", key, joined];
+        }
+        log([NSString stringWithFormat:@"参考 PoC · 签名信息：%@",
+            summary.length > 0 ? summary : @"（无 entitlements 字典——可能是无 entitlement 签名）"]);
+        CFRelease(code);
+    } @catch (NSException *exception) {
+        log([NSString stringWithFormat:@"参考 PoC · 异常 %@：%@", exception.name, exception.reason]);
     }
 }
 + (void)attemptCarKitSessionRequestWithDisplayName:(NSString *)displayName

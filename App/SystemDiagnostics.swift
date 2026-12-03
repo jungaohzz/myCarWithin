@@ -530,6 +530,8 @@ final class SystemDiagnostics: @unchecked Sendable {
     /// 配件相关 Keychain 组：配对凭据是会话准入条件之一。
     private func scanKeychainGroups() {
         logBlock("Keychain", DirectAccessoryTransport.keychainSummary())
+        // E7：身份项数据本体 + 与参考 PoC identity 的对比（只打长度与前 32 字节）。
+        logBlock("Keychain 身份数据", DirectAccessoryTransport.keychainIdentityDump())
     }
 
     /// bind 占用探测：本机是否已有进程在监听 CarPlay 相关端口。本 App 自己监听的
@@ -971,6 +973,7 @@ final class SystemDiagnostics: @unchecked Sendable {
                     let isResponse = count > 2 && (buffer[2] & 0x80) != 0
                     let answers = count > 7 ? Int(buffer[6]) << 8 | Int(buffer[7]) : 0
                     var detail = ""
+                    var sawCarPlayCtrl = false
                     if !isResponse, count > 12 {
                         let questions = Int(buffer[4]) << 8 | Int(buffer[5])
                         var questionNames: [String] = []
@@ -981,6 +984,10 @@ final class SystemDiagnostics: @unchecked Sendable {
                             offset = next + 4
                         }
                         if !questionNames.isEmpty { detail = " · 查询 \(questionNames.joined(separator: "、"))" }
+                        // E8：_carplay-ctrl 的查询帧单独立行。mDNSResponder 汇聚本机所有
+                        // 订阅者，源端口 5353 无法归因进程；发起者要到系统日志里对照
+                        // NWConcrete_nw_browser 的创建行（attribution: developer = 本 App）。
+                        sawCarPlayCtrl = questionNames.contains { $0.contains("carplay-ctrl") }
                     }
                     let isSelf = wifi == peerHost
                     if isSelf {
@@ -988,6 +995,9 @@ final class SystemDiagnostics: @unchecked Sendable {
                         if !isResponse { selfQueries += 1 }
                     } else if isResponse {
                         externalResponses += 1
+                    }
+                    if sawCarPlayCtrl {
+                        AppLog.record("mDNS 帧 · ⚑ _carplay-ctrl 查询：来自 \(peerHost):\(UInt16(bigEndian: source.sin_port)) · \(isSelf ? "本机发起（经 mDNSResponder 汇聚；发起进程对照系统日志 NWConcrete_nw_browser 行）" : "外部")\(detail)")
                     }
                     let hex = buffer[0..<min(count, 64)].map { String(format: "%02x", $0) }.joined()
                     AppLog.record("mDNS 帧 · 来自 \(peerHost):\(UInt16(bigEndian: source.sin_port)) · \(isResponse ? "响应（应答 \(answers)）" : "查询")\(detail) · \(count) 字节 · 开头 \(hex) · \(isSelf ? "本机回环" : "外部")")
