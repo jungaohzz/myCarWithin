@@ -1420,7 +1420,7 @@ static NSString *CWDumpPlistValue(id value, NSUInteger limit) {
         log([NSString stringWithFormat:@"E6 预言机 · ACCCarPlay 实例 %@ 自带 xpcConnection = %@",
             NSStringFromClass(carPlayClass), CWPointerDescribe(existingConnection)]);
         if (!existingConnection && serviceName.length > 0) {
-            NSXPCConnection *connection = [[NSXPCConnection alloc] initWithServiceName:serviceName];
+            NSXPCConnection *connection = [[NSXPCConnection alloc] initWithMachServiceName:serviceName options:0];
             connection.invalidationHandler = ^{ log(@"E6 预言机 · ACCCarPlayService 连接失效（对端拒绝或关闭）"); };
             connection.interruptionHandler = ^{ log(@"E6 预言机 · ACCCarPlayService 连接中断"); };
             [connection resume];
@@ -1458,7 +1458,7 @@ static NSString *CWDumpPlistValue(id value, NSUInteger limit) {
             for (NSUInteger i = 0; i < signature.numberOfArguments; i++)
                 [types appendFormat:@"%@ ", [NSString stringWithUTF8String:[signature getArgumentTypeAtIndex:i]] ?: @"?"];
             log([NSString stringWithFormat:@"E6 预言机 · %@ 编码：[%@]返回 %@",
-                selectorName, types, [NSString stringWithUTF8String:signature.methodReturnType ?: @"?"]]);
+                selectorName, types, [NSString stringWithUTF8String:signature.methodReturnType ?: "?"]]);
             NSInvocation *invocation = [NSInvocation invocationWithMethodSignature:signature];
             invocation.target = carPlay;
             invocation.selector = sel;
