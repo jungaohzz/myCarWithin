@@ -1225,6 +1225,17 @@ static BOOL CWReadNumericProperty(id target, NSString *getter, long long *out) {
 }
 static atomic_bool CWCarKitCallbackSeen = false;
 static atomic_bool CWCarKitStatusUnavailable = false;
+/// build 34 定案的自伤 bug：实验块/方法一结束，局部 client 被 ARC 释放，连接同一毫秒
+/// 失效（E0 连铃都没按也一样死；E4/E5 的 4099 也是回包未到先自拆）。修复：所有要等
+/// 异步回复的对象放进会话级 keep-alive，活到观察窗结束统一拆除。外层数组按会话只增
+/// （每会话一个子数组），子数组在各自的 +45 秒拆除释放，互不清对方的——两次会话
+/// 连续启动时不会误杀对方还活着的连接。
+static NSMutableArray *CWCarKitSessionKeepAlive(void) {
+    static NSMutableArray *array = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ array = [NSMutableArray array]; });
+    return array;
+}
 static BOOL CWSetObjectProperty(id target, NSString *setter, id value) {
     SEL sel = NSSelectorFromString(setter);
     if (![target respondsToSelector:sel]) return NO;
@@ -1414,6 +1425,13 @@ static NSString *CWDumpPlistValue(id value, NSUInteger limit) {
         else
             carPlay = [[carPlayClass alloc] init];
         if (!carPlay) { log(@"E6 预言机 · ACCCarPlay 实例化失败"); return; }
+        // 预言机答复是异步的：实例一释放（方法返回即发生），它自带的 xpcConnection
+        // 就失效，回复永远到不了。进会话级 keep-alive 活到 +45 秒。
+        NSMutableArray *liveObjects = [NSMutableArray array];
+        [CWCarKitSessionKeepAlive() addObject:liveObjects];
+        [liveObjects addObject:carPlay];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(45 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ [liveObjects removeAllObjects]; });
         SEL getter = NSSelectorFromString(@"xpcConnection");
         id existingConnection = [carPlay respondsToSelector:getter]
             ? ((id (*)(id, SEL))objc_msgSend)(carPlay, getter) : nil;
@@ -1481,7 +1499,9 @@ static NSString *CWDumpPlistValue(id value, NSUInteger limit) {
                 log([NSString stringWithFormat:@"E6 预言机 · %@：实例不响应，跳过", selectorName]);
                 continue;
             }
-            NSMethodSignature *signature = [carPlay instanceMethodSignatureForSelector:sel];
+            // instanceMethodSignatureForSelector: 是 NSObject 的类方法：发实例上必抛
+            // unrecognized selector（build 34 两次复现）。必须发到类对象上。
+            NSMethodSignature *signature = [carPlayClass instanceMethodSignatureForSelector:sel];
             if (!signature || signature.numberOfArguments < 4) {
                 log([NSString stringWithFormat:@"E6 预言机 · %@：签名不可用（参数 %lu）",
                     selectorName, (unsigned long)(signature ? signature.numberOfArguments : 0)]);
@@ -1673,8 +1693,21 @@ static NSString *CWDumpPlistValue(id value, NSUInteger limit) {
         // sourceVersion → E4 直连守护进程（活连接上）→ E5 直连广告入口（带 reply）。
         // 每次实验全新 client+host+连接+监听，互不污染；每个实验后 2 秒采 carkitd pid，
         // pid 变 = 崩溃重启，pid 不变 = 主动拒绝——这是“崩 vs 拒”的一锤定音证据。
+        // build 34 定案补丁：块局部 client 在块结束即被释放，六个实验的连接全部死在
+        // 创建同毫秒（E0 没按铃也死）＝自拆，不是拒绝。本轮全部对象进会话级
+        // keep-alive 活到 +45 秒，拆除时打标记与真拒绝区分。
         atomic_store(&CWCarKitCallbackSeen, false);
         __block NSInteger pressCount = 0;
+        __block BOOL keepAliveTeardown = NO;
+        NSMutableDictionary<NSString *, NSNumber *> *connectionEventCounts = [NSMutableDictionary dictionary];
+        NSMutableArray *sessionObjects = [NSMutableArray array];
+        [CWCarKitSessionKeepAlive() addObject:sessionObjects];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(45 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            keepAliveTeardown = YES;
+            [sessionObjects removeAllObjects];
+            log(@"CarKit 实验 · keep-alive 拆除（此后同标签的失效=拆卸，非 carkitd 拒绝）");
+        });
 
         // 公钥 hex 字符串（E1 起所有实验用正确类型）。
         NSString *publicKeyHex = CWPublicKeyHexFromBundledLeaf();
@@ -1714,9 +1747,12 @@ static NSString *CWDumpPlistValue(id value, NSUInteger limit) {
             NSXPCConnection *xpc = connection;
             @try {
                 xpc.invalidationHandler = ^{
-                    log([NSString stringWithFormat:@"CarKit 连接事件 · %@：连接已失效（carkitd 拒绝或关闭对端）", label]);
+                    connectionEventCounts[label] = @((connectionEventCounts[label] ?: @0).integerValue + 1);
+                    log([NSString stringWithFormat:@"CarKit 连接事件 · %@：连接已失效%@",
+                        label, keepAliveTeardown ? @"（keep-alive 拆卸）" : @"（keep-alive 存活期内失效＝对端主动关——真事件）"]);
                 };
                 xpc.interruptionHandler = ^{
+                    connectionEventCounts[label] = @((connectionEventCounts[label] ?: @0).integerValue + 1);
                     log([NSString stringWithFormat:@"CarKit 连接事件 · %@：连接中断（对端崩溃？XPC 重连中？）", label]);
                 };
             } @catch (NSException *exception) {
@@ -1743,6 +1779,7 @@ static NSString *CWDumpPlistValue(id value, NSUInteger limit) {
                 CWCrashBreadcrumb([NSString stringWithFormat:@"CarKit·实验%@ 开始", label].UTF8String);
                 id experimentClient = [[clientClass alloc] init];
                 if (!experimentClient) { log([NSString stringWithFormat:@"CarKit 实验 %@ · client init nil", label]); return; }
+                [sessionObjects addObject:experimentClient];
                 __block id experimentConnection = nil;
                 if ([experimentClient respondsToSelector:NSSelectorFromString(@"serviceConnection")]) {
                     experimentConnection = ((id (*)(id, SEL))objc_msgSend)(experimentClient, NSSelectorFromString(@"serviceConnection"));
@@ -1757,6 +1794,7 @@ static NSString *CWDumpPlistValue(id value, NSUInteger limit) {
                     }
                 }
                 id experimentHost = [[hostClass alloc] init];
+                [sessionObjects addObject:experimentHost];
                 NSMutableString *filled = [NSMutableString string];
                 for (NSString *key in recipe.allKeys) {
                     if ([key isEqualToString:@"port"]) {
@@ -1772,12 +1810,15 @@ static NSString *CWDumpPlistValue(id value, NSUInteger limit) {
                 log([NSString stringWithFormat:@"CarKit 实验 %@ · host 填上 %@", label, filled]);
                 CWDumpHostArchive(experimentHost, label, log);
                 if (!press) {
-                    // E0 对照组：连接建好、监听装好、host 不发。连接的死活完全由
-                    // “不说话”决定——E0 里连接也断 = 资格拒绝；E0 不断而 E1 断 = 消息触发。
+                    // E0 对照组：连接建好、监听装好、host 不发。keep-alive 后连接活满
+                    // 45 秒——它的死活完全由“不说话”决定：E0 也断＝资格拒绝（连不上就
+                    // 拒）；E0 不断而 E1 断＝消息触发（对端看了内容才关）。
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                                    dispatch_get_main_queue(), ^{
                         checkCarkitdPID(label);
-                        log([NSString stringWithFormat:@"CarKit 实验 %@ · 对照完成（未按铃，2 秒内无失效/中断行=连接干净）", label]);
+                        NSInteger events = (connectionEventCounts[label] ?: @0).integerValue;
+                        log([NSString stringWithFormat:@"CarKit 实验 %@ · 对照完成（未按铃，2 秒内连接事件 %ld 次：0=纯连接活着；>0=没发消息也被断，资格拒绝）",
+                            label, (long)events]);
                     });
                     return;
                 }
@@ -1830,6 +1871,7 @@ static NSString *CWDumpPlistValue(id value, NSUInteger limit) {
             }
             @try {
                 id e4Client = [[clientClass alloc] init];
+                [sessionObjects addObject:e4Client];
                 id e4Connection = [e4Client respondsToSelector:NSSelectorFromString(@"serviceConnection")]
                     ? ((id (*)(id, SEL))objc_msgSend)(e4Client, NSSelectorFromString(@"serviceConnection")) : nil;
                 if (!e4Connection) { log(@"CarKit 守护进程调用 · E4 连接取不到，跳过"); return; }
@@ -1849,6 +1891,7 @@ static NSString *CWDumpPlistValue(id value, NSUInteger limit) {
                 if (!daemonSignature || daemonSignature.numberOfArguments < 4) { log(@"CarKit 守护进程调用 · E4 签名不可用"); return; }
                 // E4 的 host：与 E1 相同配方（hex 公钥），单独构造。
                 id e4Host = [[hostClass alloc] init];
+                [sessionObjects addObject:e4Host];
                 CWSetObjectProperty(e4Host, @"setDisplayName:", displayName ?: @"CarWithin");
                 CWSetObjectProperty(e4Host, @"setDeviceIdentifier:", deviceID ?: @"");
                 CWSetObjectProperty(e4Host, @"setSourceVersion:", @"1.0.0");
@@ -1885,6 +1928,7 @@ static NSString *CWDumpPlistValue(id value, NSUInteger limit) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(27 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             @try {
                 id e5Client = [[clientClass alloc] init];
+                [sessionObjects addObject:e5Client];
                 id e5Connection = [e5Client respondsToSelector:NSSelectorFromString(@"serviceConnection")]
                     ? ((id (*)(id, SEL))objc_msgSend)(e5Client, NSSelectorFromString(@"serviceConnection")) : nil;
                 if (e5Connection) installConnectionWatchers(e5Connection, @"E5 广告");
@@ -1946,6 +1990,7 @@ static NSString *CWDumpPlistValue(id value, NSUInteger limit) {
         // 会记录“发现 N 个 CarPlay 控制服务”（它从监听器就绪起一直在浏览）。
         SEL advertiseSel = NSSelectorFromString(@"startAdvertisingCarPlayControlForUSB");
         id advertiseClient = [[clientClass alloc] init];
+        [sessionObjects addObject:advertiseClient];
         if (advertiseClient && [advertiseClient respondsToSelector:advertiseSel]) {
             @try {
                 ((void (*)(id, SEL))objc_msgSend)(advertiseClient, advertiseSel);
