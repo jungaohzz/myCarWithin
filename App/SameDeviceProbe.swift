@@ -532,6 +532,15 @@ final class SameDeviceProbe {
                     DirectAccessoryTransport.logPairedVehicles { [weak self] message in
                         DispatchQueue.main.async { self?.onLog?(message) }
                     }
+                    // E10/E11：两条活 CoreAccessories XPC 连接的协议表面（+30 秒时
+                    // transport-server 已带我们全部 iAP2 流量跑通，连接必然活着）。
+                    DirectAccessoryTransport.logCoreAccessoriesXPCInterfaces { [weak self] message in
+                        DispatchQueue.main.async { self?.onLog?(message) }
+                    }
+                    // E12：补 CarKit 侧配对记录（saveVehicle 写入实验）。
+                    DirectAccessoryTransport.attemptVehiclePairingWrite { [weak self] message in
+                        DispatchQueue.main.async { self?.onLog?(message) }
+                    }
                 }
             }
             if !requested {

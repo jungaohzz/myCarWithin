@@ -1578,6 +1578,112 @@ static NSString *CWDumpPlistValue(id value, NSUInteger limit) {
         log([NSString stringWithFormat:@"E6 预言机 · 异常 %@：%@", exception.name, exception.reason]);
     }
 }
+// ---- E10/E11：两条活 CoreAccessories XPC 连接的协议表面 ----
+// build 34 日志的两条硬证据：sharedClient 的 serverConnection 真连上了 accessoryd
+// （pid 12136，com.apple.accessories.transport-server——我们全部 iAP2 字节都走它，
+// 对端还回 ACK/0x4300，是唯一确认在听我们说话的守护进程通道）；ACCCarPlay 实例
+// 自带 xpcConnection（com.apple.coreaccessories.ACCCarPlayService）。两条连接的
+// remoteObjectInterface→protocol 就是两个守护进程暴露的完整 service_* 入口清单
+// ——accessoryd 吃下 0x4301 不翻印，但它的协议里可能就有直达的会话入口。
+static void CWDumpLiveXPCProtocol(id connection, NSString *label, void (^log)(NSString *)) {
+    if (!connection) { log([NSString stringWithFormat:@"%@ · 连接为 nil", label]); return; }
+    @try {
+        SEL interfaceSel = NSSelectorFromString(@"remoteObjectInterface");
+        if (![connection respondsToSelector:interfaceSel]) {
+            log([NSString stringWithFormat:@"%@ · 无 remoteObjectInterface（类 %@）", label, NSStringFromClass([connection class])]);
+            return;
+        }
+        id remoteInterface = ((id (*)(id, SEL))objc_msgSend)(connection, interfaceSel);
+        SEL protocolSel = NSSelectorFromString(@"protocol");
+        if (!remoteInterface || ![remoteInterface respondsToSelector:protocolSel]) {
+            log([NSString stringWithFormat:@"%@ · 接口对象无 protocol（%@）", label, CWPointerDescribe(remoteInterface)]);
+            return;
+        }
+        Protocol *proto = ((Protocol *(*)(id, SEL))objc_msgSend)(remoteInterface, protocolSel);
+        if (!proto) {
+            log([NSString stringWithFormat:@"%@ · 协议为 nil，尝试 serviceName", label]);
+            return;
+        }
+        log([NSString stringWithFormat:@"%@ · 协议 %@：全部方法如下", label, NSStringFromProtocol(proto)]);
+        for (NSInteger pass = 0; pass < 2; pass++) {
+            BOOL isRequired = (pass == 0);
+            unsigned int count = 0;
+            struct objc_method_description *list =
+                protocol_copyMethodDescriptionList(proto, isRequired, YES, &count);
+            if (list) {
+                for (unsigned int i = 0; i < count; i++) {
+                    log([NSString stringWithFormat:@"%@ · %@ 方法：%@ 类型 %@",
+                        label, isRequired ? @"必须" : @"可选",
+                        NSStringFromSelector(list[i].name),
+                        list[i].types ? @(list[i].types) : @"?"]);
+                }
+                free(list);
+            }
+        }
+        // 协议之外再看协议里引用不到的：connection 上的 remoteObjectProxy 不可碰
+        // （会发消息），但 serviceName 是本地属性，读它=注册名证据。
+        SEL nameSel = NSSelectorFromString(@"serviceName");
+        if ([connection respondsToSelector:nameSel]) {
+            id name = ((id (*)(id, SEL))objc_msgSend)(connection, nameSel);
+            log([NSString stringWithFormat:@"%@ · serviceName = %@", label, CWDescribeValue(name)]);
+        }
+    } @catch (NSException *exception) {
+        log([NSString stringWithFormat:@"%@ · 协议转储异常 %@：%@", label, exception.name, exception.reason]);
+    }
+}
++ (void)logCoreAccessoriesXPCInterfaces:(void (^)(NSString *))log {
+    if (!log) return;
+    CWCrashBreadcrumb("CarKit·E10活连接协议");
+    @try {
+        [[NSBundle bundleWithPath:@"/System/Library/PrivateFrameworks/CoreAccessories.framework"] load];
+        // E10：sharedClient.serverConnection → accessoryd（transport-server）。
+        Class clientClass = ACCClientClass();
+        if (!clientClass || ![clientClass respondsToSelector:NSSelectorFromString(@"sharedClient")]) {
+            log(@"E10 活连接协议 · CoreAccessories 客户端类缺失");
+        } else {
+            id client = ((id (*)(id, SEL))objc_msgSend)(clientClass, NSSelectorFromString(@"sharedClient"));
+            id connection = [client respondsToSelector:NSSelectorFromString(@"serverConnection")]
+                ? ((id (*)(id, SEL))objc_msgSend)(client, NSSelectorFromString(@"serverConnection")) : nil;
+            log([NSString stringWithFormat:@"E10 活连接协议 · serverConnection = %@", CWPointerDescribe(connection)]);
+            if (connection) CWDumpLiveXPCProtocol(connection, @"E10 transport-server（accessoryd）", log);
+        }
+        // E11：ACCCarPlay 实例自带的 xpcConnection → ACCCarPlayService。
+        Class carPlayClass = NSClassFromString(@"ACCCarPlay");
+        if (!carPlayClass) {
+            log(@"E11 活连接协议 · ACCCarPlay 类缺失");
+        } else {
+            id carPlay = nil;
+            SEL privateInit = NSSelectorFromString(@"_init");
+            if ([carPlayClass instancesRespondToSelector:privateInit])
+                carPlay = ((id (*)(id, SEL))objc_msgSend)((id)[carPlayClass alloc], privateInit);
+            else
+                carPlay = [[carPlayClass alloc] init];
+            if (!carPlay) { log(@"E11 活连接协议 · ACCCarPlay 实例化失败"); return; }
+            // 异步回复在途期间实例必须活着，否则连接跟着失效（build 34 教训）。
+            NSMutableArray *liveObjects = [NSMutableArray array];
+            [CWCarKitSessionKeepAlive() addObject:liveObjects];
+            [liveObjects addObject:carPlay];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(45 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{ [liveObjects removeAllObjects]; });
+            id connection = [carPlay respondsToSelector:NSSelectorFromString(@"xpcConnection")]
+                ? ((id (*)(id, SEL))objc_msgSend)(carPlay, NSSelectorFromString(@"xpcConnection")) : nil;
+            log([NSString stringWithFormat:@"E11 活连接协议 · ACCCarPlay xpcConnection = %@", CWPointerDescribe(connection)]);
+            if (connection) CWDumpLiveXPCProtocol(connection, @"E11 ACCCarPlayService", log);
+            // 顺手补 ACCCarPlay 的完整方法清单：除三个只读 oracle 外还有哪些入口
+            // （carPlayStartSessionForConnectionID:properties: 之类写动作就在这里）。
+            unsigned int methodCount = 0;
+            Method *methodList = class_copyMethodList(carPlayClass, &methodCount);
+            NSMutableArray *selectors = [NSMutableArray array];
+            for (unsigned int i = 0; methodList && i < methodCount && i < 60; i++)
+                [selectors addObject:NSStringFromSelector(method_getName(methodList[i]))];
+            if (methodList) free(methodList);
+            log([NSString stringWithFormat:@"E11 活连接协议 · ACCCarPlay 方法 %lu 个：%@",
+                (unsigned long)selectors.count, [selectors componentsJoinedByString:@" "]]);
+        }
+    } @catch (NSException *exception) {
+        log([NSString stringWithFormat:@"E10/E11 活连接协议 · 异常 %@：%@", exception.name, exception.reason]);
+    }
+}
 // ---- E9：参考 PoC 的 entitlements 对比 ----
 // com.hanlinzhou.SameDeviceCarPlayPoC 在本机做成过同机 CarPlay（keychain 里留着
 // 它的 identity）。找到它的 .app 读签名权利，差集就是候选准入钥匙（本进程 com.apple
@@ -2201,6 +2307,195 @@ static NSString *CWDumpPlistValue(id value, NSUInteger limit) {
             [matched componentsJoinedByString:@" "]]);
     } else {
         log(@"配对车辆 · Preferences 目录不可读");
+    }
+}
+// ---- E12：补上 CarKit 侧配对记录（saveVehicle 写入实验）----
+// build 34 两份日志的三个新事实合起来的入口：(1) CoreAccessories 侧 carplay.plist
+// pairings 已有 CarWithin 记录（name/bluetoothAddress/carplayWiFiUUID/supports* 全在）；
+// (2) CarKit 侧配对表全空（allVehicles=nil、CarKit.plist 不存在）——两套表分离，
+// CarKit 侧的空表很可能就是 carkitd 资格拒的原因；(3) CRPairedVehicleManager 方法
+// 清单里就有写入入口 saveVehicle:/saveVehicle:completion: 和按标识查询
+// vehicleForBluetoothAddress:/vehicleForCertificateSerial:。
+// 顺序：先读 4 个从未读过的 plist → CRVehicle 表面 → 按标识查询 → fetch → 构造
+// CRVehicle（照抄 carplay.plist 那条记录）→ saveVehicle: → 复读配对表与落盘文件。
++ (void)attemptVehiclePairingWrite:(void (^)(NSString *))log {
+    if (!log) return;
+    CWCrashBreadcrumb("CarKit·E12配对写入");
+    @try {
+        [[NSBundle bundleWithPath:@"/System/Library/PrivateFrameworks/CarKit.framework"] load];
+        // (a) 4 个从未读过的 plist——internal.carkitd 是全新发现，其余三个是配件
+        // 守护进程自己的状态，哪个里面有 carplay/配对键都是证据。
+        for (NSString *file in @[@"com.apple.internal.carkitd.plist", @"com.apple.accessoryd.plist",
+                                 @"com.apple.CoreAccessories.plist", @"com.apple.iapd.plist"]) {
+            NSString *path = [@"/var/mobile/Library/Preferences/" stringByAppendingPathComponent:file];
+            NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:path];
+            if (!plist) { log([NSString stringWithFormat:@"E12 配对写入 · %@ 不可读或不存在", file]); continue; }
+            NSMutableString *keys = [NSMutableString string];
+            for (id key in plist.allKeys) {
+                if (keys.length > 200) break;
+                if (keys.length > 0) [keys appendString:@" "];
+                [keys appendFormat:@"%@", key];
+            }
+            log([NSString stringWithFormat:@"E12 配对写入 · %@ 键：%@", file, keys]);
+            for (id key in plist.allKeys) {
+                NSString *name = [key description];
+                NSString *lower = name.lowercaseString;
+                if ([lower containsString:@"car"] || [lower containsString:@"pair"]
+                    || [lower containsString:@"vehicle"] || [lower containsString:@"session"]) {
+                    log([NSString stringWithFormat:@"E12 配对写入 · %@[%@] = %@", file, name, CWDumpPlistValue(plist[key], 300)]);
+                }
+            }
+        }
+        Class managerClass = NSClassFromString(@"CRPairedVehicleManager");
+        Class vehicleClass = NSClassFromString(@"CRVehicle");
+        if (!managerClass || !vehicleClass) {
+            log([NSString stringWithFormat:@"E12 配对写入 · 类缺失（manager=%@ vehicle=%@）",
+                managerClass ? @"在" : @"缺", vehicleClass ? @"在" : @"缺"]);
+            return;
+        }
+        // CRVehicle 表面：构造车辆对象需要知道有哪些可写属性。
+        log([NSString stringWithFormat:@"E12 配对写入 · CRVehicle：%@", CWClassSurface(vehicleClass)]);
+        id manager = [[managerClass alloc] init];
+        if (!manager) { log(@"E12 配对写入 · manager init nil"); return; }
+        // manager 的 fetch/save 都是异步的，进会话级 keep-alive 活到 +45 秒。
+        NSMutableArray *liveObjects = [NSMutableArray array];
+        [CWCarKitSessionKeepAlive() addObject:liveObjects];
+        [liveObjects addObject:manager];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(45 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ [liveObjects removeAllObjects]; });
+        // (b) 按标识直查：蓝牙地址试我们 0x4301 原标识与系统生成的两个，证书序列号
+        // 试随包 leaf.cer 的。非 nil=CarKit 侧其实有记录只是 allVehicles 没亮出来。
+        for (NSString *address in @[@"AA:58:FA:98:4F:61", @"28:02:44:b1:2b:c2"]) {
+            SEL lookup = NSSelectorFromString(@"vehicleForBluetoothAddress:");
+            if (![manager respondsToSelector:lookup]) break;
+            @try {
+                id vehicle = ((id (*)(id, SEL, id))objc_msgSend)(manager, lookup, address);
+                log([NSString stringWithFormat:@"E12 配对写入 · vehicleForBluetoothAddress:%@ = %@", address, CWDescribeValue(vehicle)]);
+            } @catch (NSException *exception) {
+                log([NSString stringWithFormat:@"E12 配对写入 · 按蓝牙 %@ 查询异常 %@", address, exception.name]);
+            }
+        }
+        NSString *serialHex = CWCertSerialHexFromBundledLeaf();
+        if (serialHex.length) {
+            SEL lookup = NSSelectorFromString(@"vehicleForCertificateSerial:");
+            if ([manager respondsToSelector:lookup]) {
+                @try {
+                    id vehicle = ((id (*)(id, SEL, id))objc_msgSend)(manager, lookup, serialHex);
+                    log([NSString stringWithFormat:@"E12 配对写入 · vehicleForCertificateSerial:%@ = %@", serialHex, CWDescribeValue(vehicle)]);
+                } @catch (NSException *exception) {
+                    log([NSString stringWithFormat:@"E12 配对写入 · 按序列号查询异常 %@", exception.name]);
+                }
+            }
+        }
+        // (c) fetch：allVehicles=nil 可能只是没拉取过。fetch 完成后复读 getter。
+        SEL fetchSel = NSSelectorFromString(@"fetchAllVehiclesWithCompletion:");
+        if ([manager respondsToSelector:fetchSel]) {
+            NSMethodSignature *fetchSignature = [managerClass instanceMethodSignatureForSelector:fetchSel];
+            if (fetchSignature && fetchSignature.numberOfArguments >= 3) {
+                NSInvocation *fetchInvocation = [NSInvocation invocationWithMethodSignature:fetchSignature];
+                fetchInvocation.target = manager;
+                fetchInvocation.selector = fetchSel;
+                void (^fetchReply)(id) = ^(id first) {
+                    log([NSString stringWithFormat:@"E12 配对写入 · fetch 回复第1参 %@",
+                        CWDescribeReplyArg((__bridge void *)first)]);
+                    // fetch 完成后立即复读配对表——此时非 nil 即真有记录。
+                    for (NSString *getter in @[@"allVehicles", @"pairedVehicles"]) {
+                        SEL sel = NSSelectorFromString(getter);
+                        if (![manager respondsToSelector:sel]) continue;
+                        @try {
+                            id value = ((id (*)(id, SEL))objc_msgSend)(manager, sel);
+                            log([NSString stringWithFormat:@"E12 配对写入 · fetch 后 %@ = %@", getter, CWDescribeValue(value)]);
+                        } @catch (NSException *exception) {
+                            log([NSString stringWithFormat:@"E12 配对写入 · fetch 后 %@ 异常 %@", getter, exception.name]);
+                        }
+                    }
+                };
+                [fetchInvocation setArgument:&fetchReply atIndex:2];
+                [fetchInvocation retainArguments];
+                @try {
+                    [fetchInvocation invoke];
+                    log(@"E12 配对写入 · fetchAllVehiclesWithCompletion: 已发出");
+                } @catch (NSException *exception) {
+                    log([NSString stringWithFormat:@"E12 配对写入 · fetch 异常 %@：%@", exception.name, exception.reason]);
+                }
+            }
+        } else {
+            log(@"E12 配对写入 · fetchAllVehiclesWithCompletion: 不存在");
+        }
+        // (d) 构造 CRVehicle 并 saveVehicle:。字段照抄 carplay.plist 已存档的 CarWithin
+        // 记录（name=CarWithin、蓝牙 AA:58:FA:98:4F:61、carplayWiFiUUID
+        // C27A1FCF-8E2B-46D8-9680-EABB902CF37A）。setter 只调表面里真实存在的。
+        id vehicle = [[vehicleClass alloc] init];
+        if (!vehicle) { log(@"E12 配对写入 · CRVehicle init nil"); return; }
+        [liveObjects addObject:vehicle];
+        NSDictionary<NSString *, NSString *> *fields = @{
+            @"displayName": @"CarWithin",
+            @"bluetoothAddress": @"AA:58:FA:98:4F:61",
+            @"carplayWiFiUUID": @"C27A1FCF-8E2B-46D8-9680-EABB902CF37A",
+        };
+        NSMutableString *filled = [NSMutableString string];
+        for (NSString *key in fields.allKeys) {
+            NSString *setter = [NSString stringWithFormat:@"set%@:", key.capitalizedString];
+            if (CWSetObjectProperty(vehicle, setter, fields[key])) [filled appendFormat:@"%@ ", key];
+        }
+        log([NSString stringWithFormat:@"E12 配对写入 · CRVehicle 填上 %@", filled]);
+        for (NSString *saveSelector in @[@"saveVehicle:", @"saveVehicle:completion:"]) {
+            SEL saveSel = NSSelectorFromString(saveSelector);
+            if (![manager respondsToSelector:saveSel]) continue;
+            NSMethodSignature *saveSignature = [managerClass instanceMethodSignatureForSelector:saveSel];
+            if (!saveSignature) continue;
+            log([NSString stringWithFormat:@"E12 配对写入 · %@ 签名：参数 %lu 个返回 %s", saveSelector,
+                (unsigned long)saveSignature.numberOfArguments, saveSignature.methodReturnType ?: "?"]);
+            NSInvocation *saveInvocation = [NSInvocation invocationWithMethodSignature:saveSignature];
+            saveInvocation.target = manager;
+            saveInvocation.selector = saveSel;
+            [saveInvocation setArgument:&vehicle atIndex:2];
+            if (saveSignature.numberOfArguments >= 4) {
+                void (^saveReply)(id) = ^(id first) {
+                    log([NSString stringWithFormat:@"E12 配对写入 · save 回复第1参 %@",
+                        CWDescribeReplyArg((__bridge void *)first)]);
+                    // 保存完成后复读配对表+落盘：写入是否真的生效。
+                    for (NSString *getter in @[@"allVehicles", @"pairedVehicles"]) {
+                        SEL sel = NSSelectorFromString(getter);
+                        if (![manager respondsToSelector:sel]) continue;
+                        @try {
+                            id value = ((id (*)(id, SEL))objc_msgSend)(manager, sel);
+                            log([NSString stringWithFormat:@"E12 配对写入 · save 后 %@ = %@", getter, CWDescribeValue(value)]);
+                        } @catch (NSException *exception) {
+                            log([NSString stringWithFormat:@"E12 配对写入 · save 后 %@ 异常 %@", getter, exception.name]);
+                        }
+                    }
+                    for (NSString *file in @[@"com.apple.CarKit.plist", @"com.apple.carkitd.plist",
+                                             @"com.apple.internal.carkitd.plist"]) {
+                        NSString *path = [@"/var/mobile/Library/Preferences/" stringByAppendingPathComponent:file];
+                        NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:path];
+                        if (!plist) { log([NSString stringWithFormat:@"E12 配对写入 · save 后 %@ 仍不存在", file]); continue; }
+                        NSMutableString *keys = [NSMutableString string];
+                        for (id key in plist.allKeys) {
+                            if (keys.length > 200) break;
+                            if (keys.length > 0) [keys appendString:@" "];
+                            [keys appendFormat:@"%@", key];
+                        }
+                        log([NSString stringWithFormat:@"E12 配对写入 · save 后 %@ 键：%@", file, keys]);
+                    }
+                };
+                [saveInvocation setArgument:&saveReply atIndex:3];
+            }
+            [saveInvocation retainArguments];
+            @try {
+                [saveInvocation invoke];
+                log([NSString stringWithFormat:@"E12 配对写入 · %@ 已发出（车辆 CarWithin/AA:58:FA:98:4F:61）", saveSelector]);
+            } @catch (NSException *exception) {
+                log([NSString stringWithFormat:@"E12 配对写入 · %@ 异常 %@：%@", saveSelector, exception.name, exception.reason]);
+            }
+            break; // 只调第一个存在的变体，避免双写。
+        }
+        if (![manager respondsToSelector:NSSelectorFromString(@"saveVehicle:")]
+            && ![manager respondsToSelector:NSSelectorFromString(@"saveVehicle:completion:")]) {
+            log(@"E12 配对写入 · 两个 saveVehicle 变体都不存在");
+        }
+    } @catch (NSException *exception) {
+        log([NSString stringWithFormat:@"E12 配对写入 · 异常 %@：%@", exception.name, exception.reason]);
     }
 }
 - (void)reportDiag:(NSString *)text {

@@ -121,6 +121,21 @@ void CWCrashBreadcrumb(const char *crumb);
 /// located under /var/containers/Bundle/Application — the entitlement diff
 /// against ours is the candidate admission key.
 + (void)logReferencePoCEntitlements:(void (^)(NSString *message))log;
+/// E10/E11: protocol surfaces of the two live CoreAccessories XPC connections —
+/// sharedClient's serverConnection (accessoryd, transport-server, the one
+/// daemon channel proven to listen to us) and ACCCarPlay's xpcConnection
+/// (ACCCarPlayService). The service_* method lists are the daemons' full
+/// entry-point inventories; accessoryd swallows 0x4301, but its protocol may
+/// carry a direct session entry.
++ (void)logCoreAccessoriesXPCInterfaces:(void (^)(NSString *message))log;
+/// E12: write the missing CarKit-side pairing record. CoreAccessories'
+/// carplay.plist already archives us as a paired vehicle; CarKit's side is
+/// empty (allVehicles nil, plists absent) — likely the eligibility gate
+/// carkitd enforces. Dumps the 4 never-read plists, queries
+/// vehicleForBluetoothAddress:/vehicleForCertificateSerial:, fetches, then
+/// constructs a CRVehicle copied from the carplay.plist record and calls
+/// saveVehicle:/saveVehicle:completion:, re-reading everything after.
++ (void)attemptVehiclePairingWrite:(void (^)(NSString *message))log;
 /// Create and destroy connections with types 0–5 to map which types this
 /// CoreAccessories build accepts; the accepted type decides how sessions see us.
 - (void)sweepConnectionTypes;
