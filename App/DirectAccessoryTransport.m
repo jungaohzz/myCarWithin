@@ -321,6 +321,26 @@ static NSString *DescribeCallbackValue(void *pointer) {
     return DescribeObject((__bridge id)pointer);
 }
 
+/// XPC 回复参数的深度描述：DescribeCallbackValue 的分类闸门（0/小整数=BOOL，非堆=裸
+/// 指针，CF 单例按地址比对）过了才当对象读，NSError 额外解 domain/code。几十轮日志
+/// 从没等到过真回复；keep-alive 修活连接后，第一条真回复必须可读，不能只打指针值。
+static NSString *CWDescribeReplyArg(void *pointer) {
+    uintptr_t raw = (uintptr_t)pointer;
+    if (raw == 0 || raw < 0x10000 || malloc_size((const void *)raw) == 0)
+        return DescribeCallbackValue(pointer);
+    @try {
+        id value = (__bridge id)pointer;
+        if ([value isKindOfClass:NSError.class]) {
+            NSError *error = (NSError *)value;
+            return [NSString stringWithFormat:@"NSError domain=%@ code=%ld：%@",
+                error.domain, (long)error.code, error.localizedDescription ?: @""];
+        }
+        return DescribeObject(value);
+    } @catch (NSException *exception) {
+        return [NSString stringWithFormat:@"堆指针 0x%lx（描述异常 %@）", (unsigned long)raw, exception.name];
+    }
+}
+
 @implementation ACCDelegateTrampoline
 - (void)reportLine:(NSString *)text {
     void (^block)(NSString *) = self.onLog;
@@ -1540,7 +1560,8 @@ static NSString *CWDumpPlistValue(id value, NSUInteger limit) {
             }
             void (^reply)(id, id) = ^(id first, id second) {
                 log([NSString stringWithFormat:@"E6 预言机回复 · %@：第1参 %@，第2参 %@",
-                    selectorName, CWPointerDescribe(first), CWPointerDescribe(second)]);
+                    selectorName,
+                    CWDescribeReplyArg((__bridge void *)first), CWDescribeReplyArg((__bridge void *)second)]);
             };
             [invocation setArgument:&reply atIndex:3];
             [invocation retainArguments];
@@ -1746,28 +1767,34 @@ static NSString *CWDumpPlistValue(id value, NSUInteger limit) {
             }
             NSXPCConnection *xpc = connection;
             @try {
+                // invalidation/interruption 在连接的内部队列回调（非主队列）；
+                // 计数字典和 keepAliveTeardown 都只在主队列碰，回调体整体跳主队列。
                 xpc.invalidationHandler = ^{
-                    connectionEventCounts[label] = @((connectionEventCounts[label] ?: @0).integerValue + 1);
-                    log([NSString stringWithFormat:@"CarKit 连接事件 · %@：连接已失效%@",
-                        label, keepAliveTeardown ? @"（keep-alive 拆卸）" : @"（keep-alive 存活期内失效＝对端主动关——真事件）"]);
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        connectionEventCounts[label] = @((connectionEventCounts[label] ?: @0).integerValue + 1);
+                        log([NSString stringWithFormat:@"CarKit 连接事件 · %@：连接已失效%@",
+                            label, keepAliveTeardown ? @"（keep-alive 拆卸）" : @"（keep-alive 存活期内失效＝对端主动关——真事件）"]);
+                    });
                 };
                 xpc.interruptionHandler = ^{
-                    connectionEventCounts[label] = @((connectionEventCounts[label] ?: @0).integerValue + 1);
-                    log([NSString stringWithFormat:@"CarKit 连接事件 · %@：连接中断（对端崩溃？XPC 重连中？）", label]);
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        connectionEventCounts[label] = @((connectionEventCounts[label] ?: @0).integerValue + 1);
+                        log([NSString stringWithFormat:@"CarKit 连接事件 · %@：连接中断（对端崩溃？XPC 重连中？）", label]);
+                    });
                 };
             } @catch (NSException *exception) {
                 log([NSString stringWithFormat:@"CarKit 连接事件 · %@：装监听异常 %@", label, exception.name]);
             }
         };
 
-        // 回调块按“指针两参”声明：绝不向参数发消息（可能是标量），只按值分类，
-        // 0x0/0x1 一眼可辨 BOOL，堆指针打类名。这是崩溃纪律的硬边界。
-        // 必须先于 runExperiment 声明（C 块没有前向引用）。
+        // 回调块按“指针两参”声明：先分类再读（CWDescribeReplyArg 内置闸门），绝不
+        // 直接向可能是指针值的参数发消息。0x0/0x1 一眼可辨 BOOL；NSError 解
+        // domain/code。必须先于 runExperiment 声明（C 块没有前向引用）。
         void (^completion)(id, id) = ^(id first, id second) {
             atomic_store(&CWCarKitCallbackSeen, true);
             CWCrashBreadcrumb("CarKit·回调已到达");
             log([NSString stringWithFormat:@"CarKit 会话请求回调 · 第1参 %@，第2参 %@",
-                CWPointerDescribe(first), CWPointerDescribe(second)]);
+                CWDescribeReplyArg((__bridge void *)first), CWDescribeReplyArg((__bridge void *)second)]);
         };
 
         // 每次实验的标准流程：新建 client → 取连接 → 装监听 → 建 host → 按 hostRecipe
@@ -1913,7 +1940,7 @@ static NSString *CWDumpPlistValue(id value, NSUInteger limit) {
                 [daemonInvocation setArgument:&hostArgument atIndex:2];
                 void (^daemonReply)(id, id) = ^(id first, id second) {
                     log([NSString stringWithFormat:@"CarKit 守护进程回复 · E4 第1参 %@，第2参 %@",
-                        CWPointerDescribe(first), CWPointerDescribe(second)]);
+                        CWDescribeReplyArg((__bridge void *)first), CWDescribeReplyArg((__bridge void *)second)]);
                 };
                 [daemonInvocation setArgument:&daemonReply atIndex:3];
                 [daemonInvocation invoke];
@@ -1960,7 +1987,8 @@ static NSString *CWDumpPlistValue(id value, NSUInteger limit) {
                                     NSString *uuid = [[NSUUID UUID] UUIDString].lowercaseString;
                                     [advertiseInvocation setArgument:&uuid atIndex:2];
                                     void (^advertiseReply)(id) = ^(id first) {
-                                        log([NSString stringWithFormat:@"CarKit 广告直连 · E5 回复第1参 %@", CWPointerDescribe(first)]);
+                                        log([NSString stringWithFormat:@"CarKit 广告直连 · E5 回复第1参 %@",
+                                            CWDescribeReplyArg((__bridge void *)first)]);
                                     };
                                     [advertiseInvocation setArgument:&advertiseReply atIndex:3];
                                     [advertiseInvocation invoke];
