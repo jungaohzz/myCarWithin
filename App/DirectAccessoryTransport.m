@@ -1419,17 +1419,46 @@ static NSString *CWDumpPlistValue(id value, NSUInteger limit) {
             ? ((id (*)(id, SEL))objc_msgSend)(carPlay, getter) : nil;
         log([NSString stringWithFormat:@"E6 预言机 · ACCCarPlay 实例 %@ 自带 xpcConnection = %@",
             NSStringFromClass(carPlayClass), CWPointerDescribe(existingConnection)]);
+        id usableConnection = existingConnection;
         if (!existingConnection && serviceName.length > 0) {
-            NSXPCConnection *connection = [[NSXPCConnection alloc] initWithMachServiceName:serviceName options:0];
-            connection.invalidationHandler = ^{ log(@"E6 预言机 · ACCCarPlayService 连接失效（对端拒绝或关闭）"); };
-            connection.interruptionHandler = ^{ log(@"E6 预言机 · ACCCarPlayService 连接中断"); };
-            [connection resume];
-            SEL setter = NSSelectorFromString(@"setXpcConnection:");
-            if ([carPlay respondsToSelector:setter]) {
-                ((void (*)(id, SEL, id))objc_msgSend)(carPlay, setter, connection);
-                log(@"E6 预言机 · 已自建 NSXPCConnection 并 setXpcConnection:（invalidation/interruption 已监听）");
+            // iOS SDK 把两个按名初始化器都标了 API_UNAVAILABLE（纯编译期闸门）。只能经
+            // objc_msgSend 调；运行时是否真有实现，先 respondsToSelector 取证再调，
+            // 免得 unrecognized selector 把 App 打死。
+            SEL machInit = NSSelectorFromString(@"initWithMachServiceName:options:");
+            SEL nameInit = NSSelectorFromString(@"initWithServiceName:");
+            BOOL hasMachInit = [NSXPCConnection instancesRespondToSelector:machInit];
+            BOOL hasNameInit = [NSXPCConnection instancesRespondToSelector:nameInit];
+            log([NSString stringWithFormat:@"E6 预言机 · 运行时初始化器：machServiceName=%d，serviceName=%d",
+                hasMachInit, hasNameInit]);
+            NSXPCConnection *connection = nil;
+            @try {
+                if (hasMachInit)
+                    connection = ((id (*)(id, SEL, NSString *, NSUInteger))objc_msgSend)(
+                        [NSXPCConnection alloc], machInit, serviceName, 0);
+                else if (hasNameInit)
+                    connection = ((id (*)(id, SEL, NSString *))objc_msgSend)(
+                        [NSXPCConnection alloc], nameInit, serviceName);
+            } @catch (NSException *exception) {
+                log([NSString stringWithFormat:@"E6 预言机 · 自建连接抛异常：%@", exception.reason ?: exception.name]);
+            }
+            if (connection) {
+                connection.invalidationHandler = ^{ log(@"E6 预言机 · ACCCarPlayService 连接失效（对端拒绝或关闭）"); };
+                connection.interruptionHandler = ^{ log(@"E6 预言机 · ACCCarPlayService 连接中断"); };
+                [connection resume];
+                usableConnection = connection;
+                SEL setter = NSSelectorFromString(@"setXpcConnection:");
+                if ([carPlay respondsToSelector:setter]) {
+                    NSMethodSignature *setterSignature = [carPlay methodSignatureForSelector:setter];
+                    const char *argType = setterSignature.numberOfArguments > 2
+                        ? [setterSignature getArgumentTypeAtIndex:2] : NULL;
+                    log([NSString stringWithFormat:@"E6 预言机 · setXpcConnection: 参数类型 = %s（'@'=对象）", argType ?: "?"]);
+                    ((void (*)(id, SEL, id))objc_msgSend)(carPlay, setter, connection);
+                    log(@"E6 预言机 · 已自建 NSXPCConnection 并 setXpcConnection:（invalidation/interruption 已监听）");
+                } else {
+                    log(@"E6 预言机 · setXpcConnection: 不存在，连接随本函数结束释放");
+                }
             } else {
-                log(@"E6 预言机 · setXpcConnection: 不存在，仅保持连接观察");
+                log(@"E6 预言机 · 自建连接失败（初始化器运行时不存在或返回 nil）");
             }
         }
         // (d) 只读预言机三连：签名先打证据，参数类型按编码自适应（NSString/整型），
@@ -1437,6 +1466,10 @@ static NSString *CWDumpPlistValue(id value, NSUInteger limit) {
         NSString *serialHex = CWCertSerialHexFromBundledLeaf();
         log([NSString stringWithFormat:@"E6 预言机 · 随包 leaf.cer 证书序列号 = %@", serialHex ?: @"（取不到，无法调预言机）"]);
         if (!serialHex.length) return;
+        if (!usableConnection) {
+            log(@"E6 预言机 · 无可用 XPC 连接，跳过三个预言机调用（避免对 nil 连接发请求）");
+            return;
+        }
         NSArray<NSString *> *oracleSelectors = @[
             @"isCarPlayPairedWithCertSerial:withReply:",
             @"isWirelessCarPlayAllowedForCertSerial:withReply:",
