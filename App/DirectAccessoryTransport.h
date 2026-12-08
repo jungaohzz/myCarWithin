@@ -136,6 +136,24 @@ void CWCrashBreadcrumb(const char *crumb);
 /// constructs a CRVehicle copied from the carplay.plist record and calls
 /// saveVehicle:/saveVehicle:completion:, re-reading everything after.
 + (void)attemptVehiclePairingWrite:(void (^)(NSString *message))log;
+/// E13: advertise this phone as a CarPlay vehicle: _carplay-ctrl._tcp with pk=/deviceid=
+/// TXT (the key forms this ecosystem uses, NativeReceiver.swift:203) plus a bait TCP
+/// listener on the advertised port. The registration is hosted by mDNSResponder, so it
+/// survives app backgrounding — the user can dwell on Settings > General > CarPlay
+/// while the kernel backlog holds any incoming connection for the log.
++ (void)startCarPlayControlAdvertisement:(void (^)(NSString *message))log;
+/// E14: restart carkitd. CoreAccessories wrote our pairing record into carplay.plist
+/// DURING the session — after carkitd had started with an empty table. kill() (clean)
+/// with task_terminate fallback; launchd respawns it and it re-reads its stores. Phase 2
+/// mirrors the record into the CarKit-side candidate store files, restarts again, then
+/// presses the doorbell on the fresh daemon and reads the pairing table back.
++ (void)restartCarkitdAndReprobe:(void (^)(NSString *message))log;
+/// E15: carkitd archaeology. (1) the carkitd binary read straight off disk, (2) the
+/// dyld shared cache streamed for CarKit key names — where the daemons' read/write
+/// code lives and which keys sit next to it, (3) the live carkitd task's memory
+/// scanned for our identifiers and pairing field names, so rejection state parsed in
+/// memory becomes visible.
++ (void)carkitdMemoryAndStringArchaeology:(void (^)(NSString *message))log;
 /// Create and destroy connections with types 0–5 to map which types this
 /// CoreAccessories build accepts; the accepted type decides how sessions see us.
 - (void)sweepConnectionTypes;

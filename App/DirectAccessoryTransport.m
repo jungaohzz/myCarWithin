@@ -11,10 +11,15 @@
 #import <Security/Security.h>
 #import <stdlib.h>
 #import <string.h>
+#import <sys/socket.h>
 #import <sys/sysctl.h>
+#import <sys/time.h>
 #import <sys/types.h>
 #import <sys/ucontext.h>
 #import <unistd.h>
+#import <arpa/inet.h>
+#import <fcntl.h>
+#import <netinet/in.h>
 #include <stdatomic.h>
 
 // Not in the public iOS SDK headers, but exported by libsystem_kernel. The iOS SDK
@@ -25,6 +30,9 @@ extern int proc_listpids(uint32_t type, uint32_t typeinfo, void *buffer, int buf
 extern int proc_name(int pid, void *buffer, uint32_t buffersize);
 extern int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
 extern int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int buffersize);
+// task_terminate lives in <mach/task.h> behind the umbrella <mach/mach.h>; redeclared
+// defensively with the compatible signature (task_t is a mach_port_t typedef).
+extern kern_return_t task_terminate(mach_port_t target_task);
 
 // Byte-for-byte the bsd/sys/proc_info.h proc_bsdinfo layout (MAXCOMLEN == 16), so the
 // kernel fills it correctly when asked for PROC_PIDTBSDINFO.
@@ -378,6 +386,20 @@ static NSString *CWDescribeReplyArg(void *pointer) {
     CWCrashBreadcrumb("ACC委托·connectionWasAuthenticated");
     [self reportLine:[NSString stringWithFormat:@"ACC 委托 · connectionWasAuthenticated %@",
         DescribeArgument(uuid)]];
+}
+@end
+
+// E13 的 NetService 发布回调转发：类必须在文件级定义（@implementation 不可嵌套）。
+@interface CWE13NetServiceLogger : NSObject <NSNetServiceDelegate>
+@property(nonatomic, copy) void (^onLog)(NSString *);
+@end
+@implementation CWE13NetServiceLogger
+- (void)netServiceDidPublish:(NSNetService *)sender {
+    if (self.onLog) self.onLog([NSString stringWithFormat:
+        @"E13 假车广告 · 发布确认：_carplay-ctrl._tcp.local 上的 %@（端口 %d）", sender.name, sender.port]);
+}
+- (void)netService:(NSNetService *)sender didNotPublish:(NSDictionary<NSString *, NSNumber *> *)errorDict {
+    if (self.onLog) self.onLog([NSString stringWithFormat:@"E13 假车广告 · 发布失败：%@", errorDict]);
 }
 @end
 
@@ -2523,6 +2545,401 @@ static void CWDumpLiveXPCProtocol(id connection, NSString *label, void (^log)(NS
     } @catch (NSException *exception) {
         log([NSString stringWithFormat:@"E12 配对写入 · 异常 %@：%@", exception.name, exception.reason]);
     }
+}
+
+#pragma mark - E13/E14/E15
+
+// E13 静态状态：广告必须进程级存活——注册由 mDNSResponder 托管，App 退后台冻结也不
+// 撤销；诱饵端口的内核 backlog 同样在冻结期继续收连接，回前台后 accept 逐条补记。
+// 这正是“切去设置页停留”流程的硬件前提。
+static NSNetService *CWE13Service = nil;
+static int CWE13ListenFD = -1;
+static dispatch_queue_t CWE13Queue = nil;
+static dispatch_source_t CWE13AcceptSource = nil;
+static id CWE13Delegate = nil;
+
++ (void)startCarPlayControlAdvertisement:(void (^)(NSString *))log {
+    if (CWE13Service) { log(@"E13 假车广告 · 已在广播（本进程只发一次），继续观察诱饵端口"); return; }
+    CWCrashBreadcrumb("E13·假车广告");
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) { log(@"E13 假车广告 · socket() 失败"); return; }
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in address;
+    memset(&address, 0, sizeof(address));
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_ANY);
+    address.sin_port = 0; // 内核挑空闲端口，避开自己的 RTSP 监听
+    if (bind(fd, (struct sockaddr *)&address, sizeof(address)) != 0 || listen(fd, 32) != 0) {
+        log([NSString stringWithFormat:@"E13 假车广告 · 监听器建立失败 errno=%d", errno]);
+        close(fd);
+        return;
+    }
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK); // accept 轮询不阻塞串行队列
+    socklen_t bound = sizeof(address);
+    if (getsockname(fd, (struct sockaddr *)&address, &bound) != 0) {
+        log([NSString stringWithFormat:@"E13 假车广告 · getsockname 失败 errno=%d", errno]);
+        close(fd);
+        return;
+    }
+    int port = ntohs(address.sin_port);
+    CWE13ListenFD = fd;
+    CWE13Queue = dispatch_queue_create("cw.e13.bait", DISPATCH_QUEUE_SERIAL);
+    CWE13AcceptSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, CWE13Queue);
+    int baitPort = port;
+    dispatch_source_set_event_handler(CWE13AcceptSource, ^{
+        for (;;) {
+            struct sockaddr_in peer;
+            memset(&peer, 0, sizeof(peer));
+            socklen_t peerLength = sizeof(peer);
+            int client = accept(CWE13ListenFD, (struct sockaddr *)&peer, &peerLength);
+            if (client < 0) break; // EWOULDBLOCK：积压已清空
+            char ip[INET_ADDRSTRLEN] = {0};
+            inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip));
+            NSString *peerText = [NSString stringWithFormat:@"%s:%d", ip, ntohs(peer.sin_port)];
+            int captured = client;
+            dispatch_async(CWE13Queue, ^{
+                CWCrashBreadcrumb("E13·诱饵命中");
+                struct timeval tv = {1, 0};
+                setsockopt(captured, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                uint8_t buffer[192] = {0};
+                ssize_t got = recv(captured, buffer, sizeof(buffer), 0);
+                NSMutableString *hex = [NSMutableString string];
+                for (ssize_t i = 0; i < got && i < 96; i++) [hex appendFormat:@"%02x", buffer[i]];
+                log([NSString stringWithFormat:@"E13 诱饵命中 · %@ 连上假车端口 %d（1 秒内收到 %zd 字节%@）",
+                    peerText, baitPort, got, got > 0 ? [NSString stringWithFormat:@"：%@", hex] : @"（只连不发也是证据）"]);
+                close(captured);
+            });
+        }
+    });
+    dispatch_resume(CWE13AcceptSource);
+    // TXT 键取本生态已证的形式：pk= 逐字节小写 hex（NativeReceiver.swift:203），
+    // deviceid 用我们 0x4301 的原始标识——系统扫描到这台“车”会拿它们做什么全是观察点。
+    NSNetService *service = [[NSNetService alloc] initWithDomain:@"local."
+        type:@"_carplay-ctrl._tcp." name:@"CarWithin" port:port];
+    NSString *pk = CWPublicKeyHexFromBundledLeaf();
+    NSMutableDictionary<NSString *, NSData *> *txt = [NSMutableDictionary dictionary];
+    if (pk) txt[@"pk"] = [pk dataUsingEncoding:NSUTF8StringEncoding];
+    txt[@"deviceid"] = [@"AA:58:FA:98:4F:61" dataUsingEncoding:NSUTF8StringEncoding];
+    txt[@"name"] = [@"CarWithin" dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *txtData = [NetService dataFromTXTRecordDictionary:txt];
+    if (txtData) [service setTXTRecord:txtData];
+    CWE13NetServiceLogger *logger = [[CWE13NetServiceLogger alloc] init];
+    logger.onLog = log;
+    service.delegate = logger;
+    [service publish];
+    CWE13Service = service;
+    CWE13Delegate = logger;
+    log([NSString stringWithFormat:@"E13 假车广告 · 已启动：_carplay-ctrl._tcp.local 实例 CarWithin、端口 %d，TXT %@（pk=%@）。可切到 设置→通用→CarPlay 停留 40 秒再回来看",
+        port, [[txt allKeys] sortedArrayUsingSelector:@selector(compare:)],
+        pk ? [NSString stringWithFormat:@"%lu 字符", (unsigned long)pk.length] : @"缺失"]);
+}
+
+// E14/E15 共用的进程查找：复用 processSnapshot 的完整内核进程表。
+static pid_t CWFindPID(NSString *name) {
+    for (NSDictionary *row in [DirectAccessoryTransport processSnapshot]) {
+        if ([row[@"name"] caseInsensitiveCompare:name] == NSOrderedSame) return (pid_t)[row[@"pid"] intValue];
+    }
+    return -1;
+}
+
+// 杀系统守护进程：先 SIGTERM（干净退出，launchd 立即重拉、无限流），EPERM 时
+// 用 task_terminate（task_for_pid-allow 资格；SIGKILL 语义，launchd 可能延迟重拉）。
+static NSString *CWKillDaemon(pid_t pid, void (^log)(NSString *)) {
+    if (pid <= 0) return @"pid 无效";
+    CWCrashBreadcrumb("E14·杀carkitd");
+    if (kill(pid, SIGTERM) == 0) return @"SIGTERM 已发出（干净退出）";
+    int termErrno = errno;
+    mach_port_t task = MACH_PORT_NULL;
+    int tfp = task_for_pid(mach_task_self(), (int)pid, &task);
+    if (tfp != 0 || task == MACH_PORT_NULL) {
+        return [NSString stringWithFormat:@"SIGTERM errno=%d、task_for_pid 失败 %d——两条路都杀不了（本身是权限证据）", termErrno, tfp];
+    }
+    kern_return_t term = task_terminate(task);
+    mach_port_deallocate(mach_task_self(), task);
+    if (term == KERN_SUCCESS) return @"task_terminate 成功（SIGKILL 语义）";
+    return [NSString stringWithFormat:@"SIGTERM errno=%d、task_terminate kr=%d", termErrno, (int)term];
+}
+
+static void CWCarkitdReadback(NSString *phase, void (^log)(NSString *)) {
+    Class managerClass = NSClassFromString(@"CRPairedVehicleManager");
+    if (!managerClass) { log([NSString stringWithFormat:@"E14 复读 · %@：CRPairedVehicleManager 不存在", phase]); return; }
+    @try {
+        id manager = [[managerClass alloc] init];
+        if (!manager) { log([NSString stringWithFormat:@"E14 复读 · %@：manager init nil", phase]); return; }
+        NSMutableArray *live = [NSMutableArray array];
+        [CWCarKitSessionKeepAlive() addObject:live];
+        [live addObject:manager];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(45 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ [live removeAllObjects]; });
+        for (NSString *getter in @[@"allVehicles", @"pairedVehicles"]) {
+            SEL sel = NSSelectorFromString(getter);
+            if (![manager respondsToSelector:sel]) continue;
+            @try {
+                __unsafe_unretained id value = ((id (*)(id, SEL))objc_msgSend)(manager, sel);
+                log([NSString stringWithFormat:@"E14 复读 · %@ %@ = %@", phase, getter, CWDescribeValue(value)]);
+            } @catch (NSException *exception) {
+                log([NSString stringWithFormat:@"E14 复读 · %@ %@ 异常 %@", phase, getter, exception.name]);
+            }
+        }
+        for (NSString *file in @[@"com.apple.CarKit.plist", @"com.apple.carkitd.plist", @"com.apple.internal.carkitd.plist"]) {
+            NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:
+                [@"/var/mobile/Library/Preferences/" stringByAppendingPathComponent:file]];
+            log([NSString stringWithFormat:@"E14 复读 · %@ %@ %@", phase, file,
+                plist ? [NSString stringWithFormat:@"存在，键：%@", [[plist allKeys] componentsJoinedByString:@" "]] : @"仍不存在"]);
+        }
+    } @catch (NSException *exception) {
+        log([NSString stringWithFormat:@"E14 复读 · %@ 异常 %@：%@", phase, exception.name, exception.reason]);
+    }
+}
+
+static void CWWriteMirroredVehicleRecord(void (^log)(NSString *)) {
+    // 镜像 CoreAccessories 侧已存档的记录结构（build 34 证据：pairings 字典、
+    // 60A46596-… 键、name/bluetoothAddress/carplayWiFiUUID + 三个 supports 开关）。
+    NSDictionary *root = @{@"pairings": @{
+        @"60A46596-927A-40BF-B35A-AE420CB3B618": @{
+            @"name": @"CarWithin",
+            @"bluetoothAddress": @"AA:58:FA:98:4F:61",
+            @"carplayWiFiUUID": @"C27A1FCF-8E2B-46D8-9680-EABB902CF37A",
+            @"supportsStartSessionRequest": @YES,
+            @"supportsUSBCarPlay": @YES,
+            @"supportsWirelessCarPlay": @YES,
+        }}};
+    NSFileManager *manager = [NSFileManager defaultManager];
+    NSString *carKitDir = @"/var/mobile/Library/CarKit";
+    NSError *error = nil;
+    BOOL dirOK = [manager createDirectoryAtPath:carKitDir withIntermediateDirectories:YES attributes:nil error:&error];
+    log([NSString stringWithFormat:@"E14 镜像写入 · %@ %@（no-sandbox 写权限的证据）",
+        carKitDir, dirOK ? @"目录已建" : [NSString stringWithFormat:@"建目录失败：%@", error.localizedDescription]]);
+    for (NSString *path in @[@"/var/mobile/Library/Preferences/com.apple.carkitd.plist",
+                             [carKitDir stringByAppendingPathComponent:@"com.apple.CarKit.plist"]]) {
+        BOOL ok = [root writeToFile:path atomically:YES];
+        log([NSString stringWithFormat:@"E14 镜像写入 · %@ %@", path, ok ? @"已写入" : @"写入失败"]);
+    }
+}
+
++ (void)restartCarkitdAndReprobe:(void (^)(NSString *))log {
+    CWCrashBreadcrumb("E14·重启实验");
+    log(@"E14 重启实验 · 已排入（+12 秒动手：等 E12 的 fetch/save 回复到齐、45 秒会话收尾之后再杀）");
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        log(@"E14 重启实验 · 阶段1（单变量：只杀不写）：carkitd 启动早于 CoreAccessories 写入配对记录，重启应重读——allVehicles 由 nil 变有即假设成立");
+        pid_t before = CWFindPID(@"carkitd");
+        if (before <= 0) { log(@"E14 重启实验 · carkitd 进程未找到，实验终止"); return; }
+        log([NSString stringWithFormat:@"E14 重启实验 · carkitd pid=%d，开始杀：%@", (int)before, CWKillDaemon(before, log)]);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            pid_t after = CWFindPID(@"carkitd");
+            if (after > 0 && after != before) {
+                log([NSString stringWithFormat:@"E14 重启实验 · 2 秒后 carkitd 已换新 pid=%d（launchd 重拉成功）", (int)after]);
+            } else if (after == before) {
+                log([NSString stringWithFormat:@"E14 重启实验 · 2 秒后 pid 仍为 %d——没杀成（权限不足）", (int)after]);
+            } else {
+                log(@"E14 重启实验 · 2 秒后 carkitd 未回来（launchd 重拉延迟或被限流）；门铃的 XPC 连接会按需拉起它");
+            }
+            CWCarkitdReadback(@"阶段1重启后", log);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                log(@"E14 重启实验 · 阶段2：镜像记录写进 CarKit 侧候选存储，再杀一次看重读结果");
+                CWWriteMirroredVehicleRecord(log);
+                pid_t second = CWFindPID(@"carkitd");
+                if (second > 0) {
+                    log([NSString stringWithFormat:@"E14 重启实验 · 阶段2 杀 pid=%d：%@", (int)second, CWKillDaemon(second, log)]);
+                } else {
+                    log(@"E14 重启实验 · 阶段2：carkitd 当前不在跑，跳过第二次杀（写入已完成）");
+                }
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    pid_t final = CWFindPID(@"carkitd");
+                    log([NSString stringWithFormat:@"E14 重启实验 · 阶段2重启后 carkitd pid=%@",
+                        final > 0 ? [NSString stringWithFormat:@"%d（新进程）", (int)final] : @"未回来（门铃会按需拉起）"]);
+                    CWCarkitdReadback(@"阶段2重启后", log);
+                    log(@"E14 重启实验 · 对重启后的 carkitd 重新按门铃：回复与重启前门铃的对比就是资格是否被重启改变的直接答案");
+                    [self attemptCarKitSessionRequestWithDisplayName:@"CarWithin"
+                        deviceID:@"AA:58:FA:98:4F:61" port:7000 log:log];
+                });
+            });
+        });
+    });
+}
+
+// E15 关键字族：CarKit 生态的键名/字段名在二进制与共享缓存里的出现位置，就是
+// “这段代码读写这个存储”的路标；命中上下文常直接带出相邻的未知键名。
+static NSArray<NSString *> *CWE15StoreKeywords(void) {
+    return @[@"carplayWiFiUUID", @"bluetoothAddress", @"supportsWirelessCarPlay", @"supportsUSBCarPlay",
+             @"com.apple.carkit", @"com.apple.CarKit", @"sessionRequestHandler", @"CARSessionRequest",
+             @"isCarPlayPaired", @"CRPairedVehicle", @"saveVehicle", @"vehicleForBluetoothAddress",
+             @"carplay-ctrl", @"pairings"];
+}
+// 堆扫描找的是“它此刻记着我们的什么”：标识、字段名、被拒绝的痕迹。
+static NSArray<NSString *> *CWE15HeapKeywords(void) {
+    return @[@"CarWithin", @"hanlinzhou", @"SameDeviceCarPlayPoC", @"AA:58:FA:98", @"C27A1FCF",
+             @"carplayWiFiUUID", @"bluetoothAddress", @"com.apple.carkit"];
+}
+static NSString *CWASCIIRunAt(const uint8_t *bytes, size_t length, size_t hit) {
+    size_t begin = hit;
+    while (begin > 0 && bytes[begin - 1] >= 0x20 && bytes[begin - 1] < 0x7f && hit - begin < 64) begin--;
+    size_t end = hit;
+    while (end < length && bytes[end] >= 0x20 && bytes[end] < 0x7f && end - hit < 64) end++;
+    if (end <= begin) return nil;
+    return [[NSString alloc] initWithBytes:bytes + begin length:end - begin encoding:NSUTF8StringEncoding];
+}
+// 首字符分派 + 每关键字封顶：一趟扫完大缓冲而不是每个关键字各扫一遍。
+static void CWScanBufferForKeywords(const uint8_t *bytes, size_t length, NSArray<NSString *> *keywords,
+                                    NSMutableDictionary<NSString *, NSMutableSet<NSString *> *> *found,
+                                    NSInteger capPerKeyword) {
+    if (!bytes || length < 4 || keywords.count == 0) return;
+    NSUInteger count = keywords.count;
+    const char **needles = calloc(count, sizeof(char *));
+    size_t *needleLengths = calloc(count, sizeof(size_t));
+    BOOL *capped = calloc(count, sizeof(BOOL));
+    BOOL lead[256] = {NO};
+    if (!needles || !needleLengths || !capped) { free(needles); free(needleLengths); free(capped); return; }
+    for (NSUInteger k = 0; k < count; k++) {
+        needles[k] = keywords[k].UTF8String;
+        needleLengths[k] = needles[k] ? strlen(needles[k]) : 0;
+        if (needleLengths[k] > 0) lead[(uint8_t)needles[k][0]] = YES;
+        if (!found[keywords[k]]) found[keywords[k]] = [NSMutableSet set];
+    }
+    const uint8_t *limit = bytes + length - 1;
+    for (const uint8_t *cursor = bytes; cursor < limit; cursor++) {
+        if (!lead[cursor[0]]) continue;
+        for (NSUInteger k = 0; k < count; k++) {
+            if (capped[k] || needleLengths[k] == 0) continue;
+            if ((size_t)(limit - cursor) + 1 < needleLengths[k]) continue;
+            if (memcmp(cursor, needles[k], needleLengths[k]) != 0) continue;
+            NSString *run = CWASCIIRunAt(bytes, length, (size_t)(cursor - bytes));
+            NSMutableSet *hits = found[keywords[k]];
+            if (run.length > 1) [hits addObject:run];
+            if ((NSInteger)hits.count >= capPerKeyword) capped[k] = YES;
+            break;
+        }
+    }
+    free(needles); free(needleLengths); free(capped);
+}
+static void CWE15Report(NSString *source, NSDictionary<NSString *, NSMutableSet<NSString *> *> *found,
+                        void (^log)(NSString *), NSInteger perKeyword) {
+    NSInteger total = 0;
+    for (NSString *keyword in found.allKeys) {
+        NSArray *runs = [[found[keyword] allObjects] sortedArrayUsingSelector:@selector(compare:)];
+        for (NSInteger i = 0; i < (NSInteger)runs.count && i < perKeyword; i++) {
+            NSString *run = runs[i];
+            if (run.length > 110) run = [run substringToIndex:110];
+            log([NSString stringWithFormat:@"E15 考古 · %@ “%@”：%@", source, keyword, run]);
+            total++;
+        }
+    }
+    if (total == 0) log([NSString stringWithFormat:@"E15 考古 · %@ 零命中", source]);
+}
+
++ (void)carkitdMemoryAndStringArchaeology:(void (^)(NSString *))log {
+    CWCrashBreadcrumb("E15·考古");
+    log(@"E15 考古 · 开始：磁盘串扫描立刻跑；堆扫描内部等 24 秒（E14 的第二次重启与重新按门铃之后，堆里可能有刚被拒绝的痕迹）");
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool {
+            // (1) carkitd 二进制本体：iOS 15 的真实路径是 CarKit.framework/Support/carkitd，
+            // 两处都试（读不到本身是 no-sandbox/文件存在性的证据）。
+            for (NSString *path in @[@"/usr/libexec/carkitd",
+                                     @"/System/Library/PrivateFrameworks/CarKit.framework/Support/carkitd"]) {
+                NSData *data = [NSData dataWithContentsOfFile:path];
+                if (!data) { log([NSString stringWithFormat:@"E15 考古 · %@ 读不到（不存在或无权限）", path]); continue; }
+                log([NSString stringWithFormat:@"E15 考古 · %@ %lu 字节，键名扫描", path, (unsigned long)data.length]);
+                NSMutableDictionary *found = [NSMutableDictionary dictionary];
+                CWScanBufferForKeywords(data.bytes, (size_t)data.length, CWE15StoreKeywords(), found, 8);
+                CWE15Report([path lastPathComponent], found, log, 6);
+            }
+            // (2) dyld 共享缓存：CarKit 等框架的真身只在缓存里（磁盘框架文件是空壳）。
+            // 4 MB 流式读，关键字命中即记；跨块边界的字符串可能漏（记录在案）。
+            NSString *cacheDirectory = @"/System/Library/Caches/com.apple.dyld";
+            NSArray *entries = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:cacheDirectory error:NULL];
+            NSUInteger const chunkSize = 4 * 1024 * 1024;
+            for (NSString *entry in entries) {
+                if (![entry hasPrefix:@"dyld_shared_cache"]) continue;
+                NSString *path = [cacheDirectory stringByAppendingPathComponent:entry];
+                NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:NULL];
+                unsigned long long size = [attrs[NSFileSize] unsignedLongLongValue];
+                log([NSString stringWithFormat:@"E15 考古 · %@ %llu MB，流式扫描开始", entry, size >> 20]);
+                NSFileHandle *handle = [NSFileHandle fileHandleForReadingAtPath:path];
+                if (!handle) { log([NSString stringWithFormat:@"E15 考古 · %@ 打不开", entry]); continue; }
+                NSMutableDictionary *found = [NSMutableDictionary dictionary];
+                uint64_t scanned = 0, reported = 0;
+                CFAbsoluteTime started = CFAbsoluteTimeGetCurrent();
+                for (;;) {
+                    @autoreleasepool {
+                        NSData *chunk = [handle readDataOfLength:chunkSize];
+                        if (chunk.length == 0) break;
+                        CWScanBufferForKeywords(chunk.bytes, (size_t)chunk.length, CWE15StoreKeywords(), found, 6);
+                        scanned += chunk.length;
+                        if (scanned - reported >= 512ULL * 1024 * 1024) {
+                            reported = scanned;
+                            log([NSString stringWithFormat:@"E15 考古 · %@ 已扫 %llu MB（%.0f 秒）", entry, scanned >> 20,
+                                CFAbsoluteTimeGetCurrent() - started]);
+                        }
+                    }
+                    BOOL allCapped = YES;
+                    for (NSString *keyword in CWE15StoreKeywords()) {
+                        if ([found[keyword] count] < 6) { allCapped = NO; break; }
+                    }
+                    if (allCapped) { log([NSString stringWithFormat:@"E15 考古 · %@ 全部关键字封顶，提前收尾", entry]); break; }
+                }
+                [handle closeFile];
+                log([NSString stringWithFormat:@"E15 考古 · %@ 扫描完成：共 %llu MB、%.0f 秒", entry, scanned >> 20,
+                    CFAbsoluteTimeGetCurrent() - started]);
+                CWE15Report(entry, found, log, 4);
+            }
+        }
+    });
+    // (3) 堆扫描：等 E14 全部落定后读 carkitd 活内存。只用 vm_read_overwrite（ReadRemoteString
+    // 已证可用），4 MB 槽探测、连续 128 MB 以上的巨型区跳过（共享缓存映射），预算 512 MB。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(24 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        pid_t pid = CWFindPID(@"carkitd");
+        if (pid <= 0) { log(@"E15 考古 · 堆扫描：carkitd 不在跑（门铃没拉起它），跳过"); return; }
+        mach_port_t task = MACH_PORT_NULL;
+        CWCrashBreadcrumb("E15·task_for_pid");
+        int tfp = task_for_pid(mach_task_self(), (int)pid, &task);
+        if (tfp != 0 || task == MACH_PORT_NULL) {
+            log([NSString stringWithFormat:@"E15 考古 · 堆扫描：task_for_pid(%d) 失败 %d——与 build 21 远程镜像探测同一权限面", (int)pid, tfp]);
+            return;
+        }
+        log([NSString stringWithFormat:@"E15 考古 · 堆扫描：carkitd pid=%d task 端口到手，后台扫 4–36 GB 用户空间（预算 512 MB）", (int)pid]);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            @autoreleasepool {
+                uint64_t const slot = 4ULL * 1024 * 1024;
+                uint64_t const low = 0x100000000ULL;
+                uint64_t const high = 0x900000000ULL;
+                uint64_t const budget = 512ULL * 1024 * 1024;
+                uint8_t *buffer = malloc(1024 * 1024);
+                uint8_t *probe = malloc(4096);
+                NSUInteger probesOK = 0, giantSlots = 0, bytesScanned = 0, readChunks = 0;
+                NSMutableDictionary *found = [NSMutableDictionary dictionary];
+                if (buffer && probe) {
+                    uint32_t run = 0;
+                    for (uint64_t base = low; base < high && bytesScanned < budget; base += slot) {
+                        vm_size_t got = 0;
+                        if (vm_read_overwrite(task, (vm_address_t)base, (vm_size_t)4096,
+                                              (vm_address_t)(uintptr_t)probe, &got) != KERN_SUCCESS) {
+                            run = 0;
+                            continue;
+                        }
+                        probesOK++;
+                        run++;
+                        if (run >= 32) { giantSlots++; continue; } // 巨型连续区=共享缓存镜像
+                        for (uint64_t offset = 0; offset < slot && bytesScanned < budget; offset += 1024 * 1024) {
+                            vm_size_t chunk = 0;
+                            if (vm_read_overwrite(task, (vm_address_t)(base + offset), (vm_size_t)(1024 * 1024),
+                                                  (vm_address_t)(uintptr_t)buffer, &chunk) != KERN_SUCCESS) continue;
+                            bytesScanned += chunk;
+                            readChunks++;
+                            CWScanBufferForKeywords(buffer, (size_t)chunk, CWE15HeapKeywords(), found, 8);
+                        }
+                    }
+                }
+                free(probe);
+                free(buffer);
+                mach_port_deallocate(mach_task_self(), task);
+                log([NSString stringWithFormat:@"E15 考古 · 堆扫描完成：探测成功 %lu 个 4MB 槽、巨型区跳过 %lu 槽、实读 %lu MB（%lu 块）",
+                    (unsigned long)probesOK, (unsigned long)giantSlots, (unsigned long)(bytesScanned >> 20), (unsigned long)readChunks]);
+                CWE15Report(@"carkitd堆", found, log, 8);
+            }
+        });
+    });
 }
 - (void)reportDiag:(NSString *)text {
     void (^block)(NSString *) = self.onDiagnostic;

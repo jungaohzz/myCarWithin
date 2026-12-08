@@ -462,6 +462,11 @@ final class SameDeviceProbe {
             if experimentCarKitRequest && !carKitRequestTried {
                 carKitRequestTried = true
                 onLog?("CarKit 会话请求 · 0x4300 到达后改走系统自身发起路径（CARSessionRequestClient.startSessionWithHost）")
+                // E13：把自己广告成一台“车”。广告由 mDNSResponder 托管，退后台冻结也不
+                // 撤销；诱饵端口的内核 backlog 在冻结期继续收连接，回前台后逐条补记。
+                DirectAccessoryTransport.startCarPlayControlAdvertisement { [weak self] message in
+                    DispatchQueue.main.async { self?.onLog?(message) }
+                }
                 // 守护进程持有什么 entitlement，暗示它可能对客户端要求什么。
                 DirectAccessoryTransport.logDaemonEntitlements { [weak self] message in
                     DispatchQueue.main.async { self?.onLog?(message) }
@@ -539,6 +544,16 @@ final class SameDeviceProbe {
                     }
                     // E12：补 CarKit 侧配对记录（saveVehicle 写入实验）。
                     DirectAccessoryTransport.attemptVehiclePairingWrite { [weak self] message in
+                        DispatchQueue.main.async { self?.onLog?(message) }
+                    }
+                    // E14/E15 也在这最后一扇守卫窗里排队：E14 内部先等 12 秒才动手杀
+                    // carkitd（E12 的 fetch/save 回复到齐之后），各阶段全部排在会话
+                    // finish 的 generation 换代之后——不受影响；E15 磁盘扫描立刻跑，
+                    // 堆扫描内部等 24 秒（E14 的第二次重启与重新按门铃之后）。
+                    DirectAccessoryTransport.restartCarkitdAndReprobe { [weak self] message in
+                        DispatchQueue.main.async { self?.onLog?(message) }
+                    }
+                    DirectAccessoryTransport.carkitdMemoryAndStringArchaeology { [weak self] message in
                         DispatchQueue.main.async { self?.onLog?(message) }
                     }
                 }
