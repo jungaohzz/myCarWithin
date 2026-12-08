@@ -321,6 +321,13 @@ static NSString *DescribeCallbackValue(void *pointer) {
     return DescribeObject((__bridge id)pointer);
 }
 
+/// 值能不能当对象发消息：小整数、未对齐、非堆分配一律不是 ObjC 对象。ACC 的
+/// getter/回调都交付过裸值（0x130、非堆指针），发消息即 SIGSEGV；@try 挡不住信号。
+static BOOL CWIsPlausibleObject(void *pointer) {
+    uintptr_t raw = (uintptr_t)pointer;
+    return raw >= 0x10000 && (raw & 0x3) == 0 && malloc_size((const void *)raw) != 0;
+}
+
 /// XPC 回复参数的深度描述：DescribeCallbackValue 的分类闸门（0/小整数=BOOL，非堆=裸
 /// 指针，CF 单例按地址比对）过了才当对象读，NSError 额外解 domain/code。几十轮日志
 /// 从没等到过真回复；keep-alive 修活连接后，第一条真回复必须可读，不能只打指针值。
@@ -1453,11 +1460,11 @@ static NSString *CWDumpPlistValue(id value, NSUInteger limit) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(45 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ [liveObjects removeAllObjects]; });
         SEL getter = NSSelectorFromString(@"xpcConnection");
-        id existingConnection = [carPlay respondsToSelector:getter]
+        __unsafe_unretained id existingConnection = [carPlay respondsToSelector:getter]
             ? ((id (*)(id, SEL))objc_msgSend)(carPlay, getter) : nil;
         log([NSString stringWithFormat:@"E6 预言机 · ACCCarPlay 实例 %@ 自带 xpcConnection = %@",
             NSStringFromClass(carPlayClass), CWPointerDescribe(existingConnection)]);
-        id usableConnection = existingConnection;
+        __unsafe_unretained id usableConnection = existingConnection;
         if (!existingConnection && serviceName.length > 0) {
             // iOS SDK 把两个按名初始化器都标了 API_UNAVAILABLE（纯编译期闸门）。只能经
             // objc_msgSend 调；运行时是否真有实现，先 respondsToSelector 取证再调，
@@ -1558,10 +1565,15 @@ static NSString *CWDumpPlistValue(id value, NSUInteger limit) {
                     argumentType ? @(argumentType) : @"?"]);
                 continue;
             }
-            void (^reply)(id, id) = ^(id first, id second) {
+            // 回复块参数必须是 void*：预言机按标量回调（build 37 日志 121806 的崩溃
+            // = 守护进程用原始值 6 调块，ARC 在块退出时 objc_release(0x6) → SIGSEGV
+            // 在 XPC 连接队列线程）。id 参数隐含 __strong + 退出释放，void* 无任何
+            // ARC 语义；描述前 CWDescribeReplyArg 自己有闸门。
+            void (^reply)(void *, void *) = ^(void *first, void *second) {
+                CWCrashBreadcrumb("CarKit·E6回复块");
                 log([NSString stringWithFormat:@"E6 预言机回复 · %@：第1参 %@，第2参 %@",
                     selectorName,
-                    CWDescribeReplyArg((__bridge void *)first), CWDescribeReplyArg((__bridge void *)second)]);
+                    CWDescribeReplyArg(first), CWDescribeReplyArg(second)]);
             };
             [invocation setArgument:&reply atIndex:3];
             [invocation retainArguments];
@@ -1593,10 +1605,11 @@ static void CWDumpLiveXPCProtocol(id connection, NSString *label, void (^log)(NS
             log([NSString stringWithFormat:@"%@ · 无 remoteObjectInterface（类 %@）", label, NSStringFromClass([connection class])]);
             return;
         }
-        id remoteInterface = ((id (*)(id, SEL))objc_msgSend)(connection, interfaceSel);
+        __unsafe_unretained id remoteInterface = ((id (*)(id, SEL))objc_msgSend)(connection, interfaceSel);
         SEL protocolSel = NSSelectorFromString(@"protocol");
-        if (!remoteInterface || ![remoteInterface respondsToSelector:protocolSel]) {
-            log([NSString stringWithFormat:@"%@ · 接口对象无 protocol（%@）", label, CWPointerDescribe(remoteInterface)]);
+        if (!CWIsPlausibleObject((__bridge void *)remoteInterface)
+            || ![remoteInterface respondsToSelector:protocolSel]) {
+            log([NSString stringWithFormat:@"%@ · 接口对象缺失或为裸值（%@）", label, CWPointerDescribe(remoteInterface)]);
             return;
         }
         Protocol *proto = ((Protocol *(*)(id, SEL))objc_msgSend)(remoteInterface, protocolSel);
@@ -1624,7 +1637,7 @@ static void CWDumpLiveXPCProtocol(id connection, NSString *label, void (^log)(NS
         // （会发消息），但 serviceName 是本地属性，读它=注册名证据。
         SEL nameSel = NSSelectorFromString(@"serviceName");
         if ([connection respondsToSelector:nameSel]) {
-            id name = ((id (*)(id, SEL))objc_msgSend)(connection, nameSel);
+            __unsafe_unretained id name = ((id (*)(id, SEL))objc_msgSend)(connection, nameSel);
             log([NSString stringWithFormat:@"%@ · serviceName = %@", label, CWDescribeValue(name)]);
         }
     } @catch (NSException *exception) {
@@ -1641,11 +1654,15 @@ static void CWDumpLiveXPCProtocol(id connection, NSString *label, void (^log)(NS
         if (!clientClass || ![clientClass respondsToSelector:NSSelectorFromString(@"sharedClient")]) {
             log(@"E10 活连接协议 · CoreAccessories 客户端类缺失");
         } else {
-            id client = ((id (*)(id, SEL))objc_msgSend)(clientClass, NSSelectorFromString(@"sharedClient"));
-            id connection = [client respondsToSelector:NSSelectorFromString(@"serverConnection")]
+            __unsafe_unretained id client = ((id (*)(id, SEL))objc_msgSend)(clientClass, NSSelectorFromString(@"sharedClient"));
+            __unsafe_unretained id connection = [client respondsToSelector:NSSelectorFromString(@"serverConnection")]
                 ? ((id (*)(id, SEL))objc_msgSend)(client, NSSelectorFromString(@"serverConnection")) : nil;
             log([NSString stringWithFormat:@"E10 活连接协议 · serverConnection = %@", CWPointerDescribe(connection)]);
-            if (connection) CWDumpLiveXPCProtocol(connection, @"E10 transport-server（accessoryd）", log);
+            // getter 可能交付裸值（0x130 一族）：不过闸门不向它发消息。
+            if (CWIsPlausibleObject((__bridge void *)connection))
+                CWDumpLiveXPCProtocol(connection, @"E10 transport-server（accessoryd）", log);
+            else if (connection)
+                log(@"E10 活连接协议 · serverConnection 是裸值，跳过协议 dump");
         }
         // E11：ACCCarPlay 实例自带的 xpcConnection → ACCCarPlayService。
         Class carPlayClass = NSClassFromString(@"ACCCarPlay");
@@ -1665,10 +1682,13 @@ static void CWDumpLiveXPCProtocol(id connection, NSString *label, void (^log)(NS
             [liveObjects addObject:carPlay];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(45 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{ [liveObjects removeAllObjects]; });
-            id connection = [carPlay respondsToSelector:NSSelectorFromString(@"xpcConnection")]
+            __unsafe_unretained id connection = [carPlay respondsToSelector:NSSelectorFromString(@"xpcConnection")]
                 ? ((id (*)(id, SEL))objc_msgSend)(carPlay, NSSelectorFromString(@"xpcConnection")) : nil;
             log([NSString stringWithFormat:@"E11 活连接协议 · ACCCarPlay xpcConnection = %@", CWPointerDescribe(connection)]);
-            if (connection) CWDumpLiveXPCProtocol(connection, @"E11 ACCCarPlayService", log);
+            if (CWIsPlausibleObject((__bridge void *)connection))
+                CWDumpLiveXPCProtocol(connection, @"E11 ACCCarPlayService", log);
+            else if (connection)
+                log(@"E11 活连接协议 · xpcConnection 是裸值，跳过协议 dump");
             // 顺手补 ACCCarPlay 的完整方法清单：除三个只读 oracle 外还有哪些入口
             // （carPlayStartSessionForConnectionID:properties: 之类写动作就在这里）。
             unsigned int methodCount = 0;
@@ -1896,11 +1916,13 @@ static void CWDumpLiveXPCProtocol(id connection, NSString *label, void (^log)(NS
         // 回调块按“指针两参”声明：先分类再读（CWDescribeReplyArg 内置闸门），绝不
         // 直接向可能是指针值的参数发消息。0x0/0x1 一眼可辨 BOOL；NSError 解
         // domain/code。必须先于 runExperiment 声明（C 块没有前向引用）。
-        void (^completion)(id, id) = ^(id first, id second) {
+        // 参数用 void* 而非 id：id 参数会被 ARC 在块退出时 objc_release，守护进程
+        // 按标量调块时就是释放裸值（build 37 日志 121806 的 E6 回复即此崩法）。
+        void (^completion)(void *, void *) = ^(void *first, void *second) {
             atomic_store(&CWCarKitCallbackSeen, true);
             CWCrashBreadcrumb("CarKit·回调已到达");
             log([NSString stringWithFormat:@"CarKit 会话请求回调 · 第1参 %@，第2参 %@",
-                CWDescribeReplyArg((__bridge void *)first), CWDescribeReplyArg((__bridge void *)second)]);
+                CWDescribeReplyArg(first), CWDescribeReplyArg(second)]);
         };
 
         // 每次实验的标准流程：新建 client → 取连接 → 装监听 → 建 host → 按 hostRecipe
@@ -2011,9 +2033,10 @@ static void CWDumpLiveXPCProtocol(id connection, NSString *label, void (^log)(NS
                 installConnectionWatchers(e4Connection, @"E4 直连");
                 SEL interfaceSel = NSSelectorFromString(@"remoteObjectInterface");
                 if (![e4Connection respondsToSelector:interfaceSel]) { log(@"CarKit 守护进程调用 · E4 连接无 remoteObjectInterface"); return; }
-                id remoteInterface = ((id (*)(id, SEL))objc_msgSend)(e4Connection, interfaceSel);
+                __unsafe_unretained id remoteInterface = ((id (*)(id, SEL))objc_msgSend)(e4Connection, interfaceSel);
                 SEL protocolSel = NSSelectorFromString(@"protocol");
-                if (!remoteInterface || ![remoteInterface respondsToSelector:protocolSel]) { log(@"CarKit 守护进程调用 · E4 接口无 protocol"); return; }
+                if (!CWIsPlausibleObject((__bridge void *)remoteInterface)
+                    || ![remoteInterface respondsToSelector:protocolSel]) { log(@"CarKit 守护进程调用 · E4 接口无 protocol"); return; }
                 Protocol *remoteProtocol = ((Protocol *(*)(id, SEL))objc_msgSend)(remoteInterface, protocolSel);
                 if (!remoteProtocol) { log(@"CarKit 守护进程调用 · E4 协议为 nil"); return; }
                 SEL daemonSel = NSSelectorFromString(@"service_startSessionWithHost:reply:");
@@ -2032,11 +2055,10 @@ static void CWDumpLiveXPCProtocol(id connection, NSString *label, void (^log)(NS
                 CWSetObjectProperty(e4Host, @"setPublicKey:", publicKeyHex ?: @"");
                 SEL proxySel = NSSelectorFromString(@"remoteObjectProxyWithErrorHandler:");
                 if (![e4Connection respondsToSelector:proxySel]) { log(@"CarKit 守护进程调用 · E4 无代理入口"); return; }
-                id proxy = ((id (*)(id, SEL, id))objc_msgSend)(e4Connection, proxySel, ^(id error) {
-                    @try {
-                        log([NSString stringWithFormat:@"CarKit 守护进程调用 · E4 XPC 错误 %@",
-                            [error isKindOfClass:NSError.class] ? CWDescribeValue(error) : CWPointerDescribe(error)]);
-                    } @catch (NSException *exception) { log(@"CarKit 守护进程调用 · E4 XPC 错误（不可读）"); }
+                id proxy = ((id (*)(id, SEL, id))objc_msgSend)(e4Connection, proxySel, ^(void *error) {
+                    CWCrashBreadcrumb("CarKit·E4错误回调");
+                    log([NSString stringWithFormat:@"CarKit 守护进程调用 · E4 XPC 错误 %@",
+                        CWDescribeReplyArg(error)]);
                 });
                 if (!proxy) { log(@"CarKit 守护进程调用 · E4 代理为 nil"); return; }
                 NSInvocation *daemonInvocation = [NSInvocation invocationWithMethodSignature:daemonSignature];
@@ -2044,9 +2066,10 @@ static void CWDumpLiveXPCProtocol(id connection, NSString *label, void (^log)(NS
                 daemonInvocation.selector = daemonSel;
                 id hostArgument = e4Host;
                 [daemonInvocation setArgument:&hostArgument atIndex:2];
-                void (^daemonReply)(id, id) = ^(id first, id second) {
+                void (^daemonReply)(void *, void *) = ^(void *first, void *second) {
+                    CWCrashBreadcrumb("CarKit·E4回复块");
                     log([NSString stringWithFormat:@"CarKit 守护进程回复 · E4 第1参 %@，第2参 %@",
-                        CWDescribeReplyArg((__bridge void *)first), CWDescribeReplyArg((__bridge void *)second)]);
+                        CWDescribeReplyArg(first), CWDescribeReplyArg(second)]);
                 };
                 [daemonInvocation setArgument:&daemonReply atIndex:3];
                 [daemonInvocation invoke];
@@ -2069,8 +2092,9 @@ static void CWDumpLiveXPCProtocol(id connection, NSString *label, void (^log)(NS
                 SEL protocolSel = NSSelectorFromString(@"protocol");
                 SEL advertiseUUIDSel = NSSelectorFromString(@"service_startAdvertisingCarPlayControlForWiFiUUID:reply:");
                 if (e5Connection && [e5Connection respondsToSelector:interfaceSel]) {
-                    id remoteInterface = ((id (*)(id, SEL))objc_msgSend)(e5Connection, interfaceSel);
-                    Protocol *remoteProtocol = remoteInterface && [remoteInterface respondsToSelector:protocolSel]
+                    __unsafe_unretained id remoteInterface = ((id (*)(id, SEL))objc_msgSend)(e5Connection, interfaceSel);
+                    Protocol *remoteProtocol = CWIsPlausibleObject((__bridge void *)remoteInterface)
+                        && [remoteInterface respondsToSelector:protocolSel]
                         ? ((Protocol *(*)(id, SEL))objc_msgSend)(remoteInterface, protocolSel) : NULL;
                     if (remoteProtocol) {
                         struct objc_method_description advertiseDesc = protocol_getMethodDescription(remoteProtocol, advertiseUUIDSel, YES, YES);
@@ -2080,11 +2104,10 @@ static void CWDumpLiveXPCProtocol(id connection, NSString *label, void (^log)(NS
                             if (advertiseSignature && advertiseSignature.numberOfArguments >= 3) {
                                 SEL proxySel = NSSelectorFromString(@"remoteObjectProxyWithErrorHandler:");
                                 id proxy = [e5Connection respondsToSelector:proxySel]
-                                    ? ((id (*)(id, SEL, id))objc_msgSend)(e5Connection, proxySel, ^(id error) {
-                                        @try {
-                                            log([NSString stringWithFormat:@"CarKit 广告直连 · E5 XPC 错误 %@",
-                                                [error isKindOfClass:NSError.class] ? CWDescribeValue(error) : CWPointerDescribe(error)]);
-                                        } @catch (NSException *exception) { log(@"CarKit 广告直连 · E5 XPC 错误（不可读）"); }
+                                    ? ((id (*)(id, SEL, id))objc_msgSend)(e5Connection, proxySel, ^(void *error) {
+                                        CWCrashBreadcrumb("CarKit·E5错误回调");
+                                        log([NSString stringWithFormat:@"CarKit 广告直连 · E5 XPC 错误 %@",
+                                            CWDescribeReplyArg(error)]);
                                     }) : nil;
                                 if (proxy) {
                                     NSInvocation *advertiseInvocation = [NSInvocation invocationWithMethodSignature:advertiseSignature];
@@ -2092,9 +2115,10 @@ static void CWDumpLiveXPCProtocol(id connection, NSString *label, void (^log)(NS
                                     advertiseInvocation.selector = advertiseUUIDSel;
                                     NSString *uuid = [[NSUUID UUID] UUIDString].lowercaseString;
                                     [advertiseInvocation setArgument:&uuid atIndex:2];
-                                    void (^advertiseReply)(id) = ^(id first) {
+                                    void (^advertiseReply)(void *) = ^(void *first) {
+                                        CWCrashBreadcrumb("CarKit·E5回复块");
                                         log([NSString stringWithFormat:@"CarKit 广告直连 · E5 回复第1参 %@",
-                                            CWDescribeReplyArg((__bridge void *)first)]);
+                                            CWDescribeReplyArg(first)]);
                                     };
                                     [advertiseInvocation setArgument:&advertiseReply atIndex:3];
                                     [advertiseInvocation invoke];
@@ -2369,7 +2393,7 @@ static void CWDumpLiveXPCProtocol(id connection, NSString *label, void (^log)(NS
             SEL lookup = NSSelectorFromString(@"vehicleForBluetoothAddress:");
             if (![manager respondsToSelector:lookup]) break;
             @try {
-                id vehicle = ((id (*)(id, SEL, id))objc_msgSend)(manager, lookup, address);
+                __unsafe_unretained id vehicle = ((id (*)(id, SEL, id))objc_msgSend)(manager, lookup, address);
                 log([NSString stringWithFormat:@"E12 配对写入 · vehicleForBluetoothAddress:%@ = %@", address, CWDescribeValue(vehicle)]);
             } @catch (NSException *exception) {
                 log([NSString stringWithFormat:@"E12 配对写入 · 按蓝牙 %@ 查询异常 %@", address, exception.name]);
@@ -2380,7 +2404,7 @@ static void CWDumpLiveXPCProtocol(id connection, NSString *label, void (^log)(NS
             SEL lookup = NSSelectorFromString(@"vehicleForCertificateSerial:");
             if ([manager respondsToSelector:lookup]) {
                 @try {
-                    id vehicle = ((id (*)(id, SEL, id))objc_msgSend)(manager, lookup, serialHex);
+                    __unsafe_unretained id vehicle = ((id (*)(id, SEL, id))objc_msgSend)(manager, lookup, serialHex);
                     log([NSString stringWithFormat:@"E12 配对写入 · vehicleForCertificateSerial:%@ = %@", serialHex, CWDescribeValue(vehicle)]);
                 } @catch (NSException *exception) {
                     log([NSString stringWithFormat:@"E12 配对写入 · 按序列号查询异常 %@", exception.name]);
@@ -2395,15 +2419,16 @@ static void CWDumpLiveXPCProtocol(id connection, NSString *label, void (^log)(NS
                 NSInvocation *fetchInvocation = [NSInvocation invocationWithMethodSignature:fetchSignature];
                 fetchInvocation.target = manager;
                 fetchInvocation.selector = fetchSel;
-                void (^fetchReply)(id) = ^(id first) {
+                void (^fetchReply)(void *) = ^(void *first) {
+                    CWCrashBreadcrumb("CarKit·E12fetch回复块");
                     log([NSString stringWithFormat:@"E12 配对写入 · fetch 回复第1参 %@",
-                        CWDescribeReplyArg((__bridge void *)first)]);
+                        CWDescribeReplyArg(first)]);
                     // fetch 完成后立即复读配对表——此时非 nil 即真有记录。
                     for (NSString *getter in @[@"allVehicles", @"pairedVehicles"]) {
                         SEL sel = NSSelectorFromString(getter);
                         if (![manager respondsToSelector:sel]) continue;
                         @try {
-                            id value = ((id (*)(id, SEL))objc_msgSend)(manager, sel);
+                            __unsafe_unretained id value = ((id (*)(id, SEL))objc_msgSend)(manager, sel);
                             log([NSString stringWithFormat:@"E12 配对写入 · fetch 后 %@ = %@", getter, CWDescribeValue(value)]);
                         } @catch (NSException *exception) {
                             log([NSString stringWithFormat:@"E12 配对写入 · fetch 后 %@ 异常 %@", getter, exception.name]);
@@ -2451,15 +2476,16 @@ static void CWDumpLiveXPCProtocol(id connection, NSString *label, void (^log)(NS
             saveInvocation.selector = saveSel;
             [saveInvocation setArgument:&vehicle atIndex:2];
             if (saveSignature.numberOfArguments >= 4) {
-                void (^saveReply)(id) = ^(id first) {
+                void (^saveReply)(void *) = ^(void *first) {
+                    CWCrashBreadcrumb("CarKit·E12save回复块");
                     log([NSString stringWithFormat:@"E12 配对写入 · save 回复第1参 %@",
-                        CWDescribeReplyArg((__bridge void *)first)]);
+                        CWDescribeReplyArg(first)]);
                     // 保存完成后复读配对表+落盘：写入是否真的生效。
                     for (NSString *getter in @[@"allVehicles", @"pairedVehicles"]) {
                         SEL sel = NSSelectorFromString(getter);
                         if (![manager respondsToSelector:sel]) continue;
                         @try {
-                            id value = ((id (*)(id, SEL))objc_msgSend)(manager, sel);
+                            __unsafe_unretained id value = ((id (*)(id, SEL))objc_msgSend)(manager, sel);
                             log([NSString stringWithFormat:@"E12 配对写入 · save 后 %@ = %@", getter, CWDescribeValue(value)]);
                         } @catch (NSException *exception) {
                             log([NSString stringWithFormat:@"E12 配对写入 · save 后 %@ 异常 %@", getter, exception.name]);
@@ -2614,9 +2640,13 @@ static void CWDumpLiveXPCProtocol(id connection, NSString *label, void (^log)(NS
     }
     @try {
         CWCrashBreadcrumb([NSString stringWithFormat:@"dump·%@", name].UTF8String);
-        id result = ((id (*)(id, SEL, id))objc_msgSend)(self.client, NSSelectorFromString(name), argument);
+        // ACC getter 会返回裸值：propertiesForEndpointWithUUID: 在 build 37 崩溃日志里
+        // 回过 0x130（与属性回调传过的原始整数同款）。id 局部变量会被 ARC 在作用域
+        // 退出时 objc_release——释放 0x130 同样是 SIGSEGV。__unsafe_unretained 关掉
+        // 释放，描述一律走 DescribeCallbackValue 的闸门（小整数/非堆指针不当对象读）。
+        __unsafe_unretained id result = ((id (*)(id, SEL, id))objc_msgSend)(self.client, NSSelectorFromString(name), argument);
         CWCrashBreadcrumb([NSString stringWithFormat:@"dump·%@·已返回", name].UTF8String);
-        [self reportDiag:[NSString stringWithFormat:@"%@ · %@：%@", label, argument, DescribeObject(result)]];
+        [self reportDiag:[NSString stringWithFormat:@"%@ · %@：%@", label, argument, DescribeCallbackValue((__bridge void *)result)]];
     } @catch (NSException *exception) {
         [self reportDiag:[NSString stringWithFormat:@"%@ · 调用异常 %@", label, exception.name]];
     }
@@ -2809,11 +2839,11 @@ static void CWDumpLiveXPCProtocol(id connection, NSString *label, void (^log)(NS
     if ([self.client respondsToSelector:server]) {
         @try {
             CWCrashBreadcrumb("dumpRuntime·serverConnection");
-            id connection = ((id (*)(id, SEL))objc_msgSend)(self.client, server);
-            [self reportDiag:[NSString stringWithFormat:@"ACC 服务连接 · %@", DescribeObject(connection)]];
-            if (connection && [connection respondsToSelector:@selector(endpoint)]) {
-                id endpoint = ((id (*)(id, SEL))objc_msgSend)(connection, NSSelectorFromString(@"endpoint"));
-                [self reportDiag:[NSString stringWithFormat:@"ACC 服务连接端点 · %@", DescribeObject(endpoint)]];
+            __unsafe_unretained id connection = ((id (*)(id, SEL))objc_msgSend)(self.client, server);
+            [self reportDiag:[NSString stringWithFormat:@"ACC 服务连接 · %@", DescribeCallbackValue((__bridge void *)connection)]];
+            if (CWIsPlausibleObject((__bridge void *)connection) && [connection respondsToSelector:@selector(endpoint)]) {
+                __unsafe_unretained id endpoint = ((id (*)(id, SEL))objc_msgSend)(connection, NSSelectorFromString(@"endpoint"));
+                [self reportDiag:[NSString stringWithFormat:@"ACC 服务连接端点 · %@", DescribeCallbackValue((__bridge void *)endpoint)]];
             }
         } @catch (NSException *exception) {
             [self reportDiag:[NSString stringWithFormat:@"ACC 服务连接转储异常 %@", exception.name]];
@@ -2824,8 +2854,8 @@ static void CWDumpLiveXPCProtocol(id connection, NSString *label, void (^log)(NS
         if (![self.client respondsToSelector:selector]) continue;
         @try {
             CWCrashBreadcrumb([NSString stringWithFormat:@"dumpRuntime·%@", name].UTF8String);
-            id handlers = ((id (*)(id, SEL))objc_msgSend)(self.client, selector);
-            [self reportDiag:[NSString stringWithFormat:@"ACC 变更处理器表 · %@：%@", name, DescribeObject(handlers)]];
+            __unsafe_unretained id handlers = ((id (*)(id, SEL))objc_msgSend)(self.client, selector);
+            [self reportDiag:[NSString stringWithFormat:@"ACC 变更处理器表 · %@：%@", name, DescribeCallbackValue((__bridge void *)handlers)]];
         } @catch (NSException *exception) {
             [self reportDiag:[NSString stringWithFormat:@"ACC 变更处理器表 · %@ 异常 %@", name, exception.name]];
         }
