@@ -396,7 +396,7 @@ static NSString *CWDescribeReplyArg(void *pointer) {
 @implementation CWE13NetServiceLogger
 - (void)netServiceDidPublish:(NSNetService *)sender {
     if (self.onLog) self.onLog([NSString stringWithFormat:
-        @"E13 假车广告 · 发布确认：_carplay-ctrl._tcp.local 上的 %@（端口 %d）", sender.name, sender.port]);
+        @"E13 假车广告 · 发布确认：_carplay-ctrl._tcp.local 上的 %@（端口 %ld）", sender.name, (long)sender.port]);
 }
 - (void)netService:(NSNetService *)sender didNotPublish:(NSDictionary<NSString *, NSNumber *> *)errorDict {
     if (self.onLog) self.onLog([NSString stringWithFormat:@"E13 假车广告 · 发布失败：%@", errorDict]);
@@ -2623,8 +2623,8 @@ static id CWE13Delegate = nil;
     if (pk) txt[@"pk"] = [pk dataUsingEncoding:NSUTF8StringEncoding];
     txt[@"deviceid"] = [@"AA:58:FA:98:4F:61" dataUsingEncoding:NSUTF8StringEncoding];
     txt[@"name"] = [@"CarWithin" dataUsingEncoding:NSUTF8StringEncoding];
-    NSData *txtData = [NetService dataFromTXTRecordDictionary:txt];
-    if (txtData) [service setTXTRecord:txtData];
+    NSData *txtData = [NSNetService dataFromTXTRecordDictionary:txt];
+    if (txtData) [service setTXTRecordData:txtData];
     CWE13NetServiceLogger *logger = [[CWE13NetServiceLogger alloc] init];
     logger.onLog = log;
     service.delegate = logger;
