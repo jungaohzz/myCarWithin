@@ -64,13 +64,8 @@ struct CWProcBSDInfo {
 #define CWPROC_ALL_PIDS 1
 #define CWPROC_PIDTBSDINFO 3
 
-// The iOS SDK ships no <notify.h>, so the two libsystem_notify entry points are
-// declared with their XNU signatures. Registration always succeeds; only a delivery
-// of the notification is evidence that some process posted it.
-extern uint32_t notify_register_dispatch(const char *name, int *out_token, dispatch_queue_t queue,
-                                         void (^handler)(int token));
-extern void notify_cancel(int token);
-
+// <notify.h> (imported above) declares the libsystem_notify entry points; the manual
+// externs that used to live here conflicted with it (void vs uint32_t notify_cancel).
 int CWDarwinNotifyRegister(NSString *name, dispatch_queue_t queue, void (^handler)(void)) {
     if (name.length == 0 || handler == nil || queue == NULL) return -1;
     int token = 0;
@@ -1895,7 +1890,8 @@ static id CWE20IdentifierResult = nil; // E20 的 identifier 回复落点，E16 
             invocation.selector = NSSelectorFromString(useName);
             uint32_t connectionID = candidate;
             uint64_t connectionID64 = candidate;
-            [invocation setArgument:(idIs64 ? &connectionID64 : &connectionID) atIndex:2];
+            if (idIs64) [invocation setArgument:&connectionID64 atIndex:2];
+            else [invocation setArgument:&connectionID atIndex:2];
             NSDictionary *properties = @{}; // 第一问只探 ConnectionID 有效性，属性留空。
             [invocation setArgument:&properties atIndex:3];
             if (hasReplyBlock) {
@@ -1946,7 +1942,8 @@ static id CWE20IdentifierResult = nil; // E20 的 identifier 回复落点，E16 
                 invocation.selector = NSSelectorFromString(useName);
                 uint32_t connectionID = candidate;
                 uint64_t connectionID64 = candidate;
-                [invocation setArgument:(idIs64 ? &connectionID64 : &connectionID) atIndex:2];
+                if (idIs64) [invocation setArgument:&connectionID64 atIndex:2];
+                else [invocation setArgument:&connectionID atIndex:2];
                 [invocation setArgument:&properties atIndex:3];
                 if (hasReplyBlock) {
                     void (^reply)(void *, void *) = ^(void *first, void *second) {
@@ -3221,8 +3218,10 @@ static void CWE15Report(NSString *source, NSDictionary<NSString *, NSMutableSet<
                 // 边界上。改用 mach_vm_region_recurse 枚举真实映射区域：跳过不可读
                 // 与巨型区（共享缓存镜像），逐区域分块读。前 40 个区域本身先打日志，
                 // 这就是“0 命中”谜底的解剖图——下一次再瞎猜地址区间就有据可依。
-                mach_vm_address_t address = 0;
-                mach_vm_size_t size = 0;
+                // mach_vm_region_recurse 不在 Darwin 模块里；vm_region_recurse_64
+                // （<mach/vm_map.h>，arm64 上同一实现）是 SDK 明确给出的替代。
+                vm_address_t address = 0;
+                vm_size_t size = 0;
                 natural_t depth = 0;
                 uint64_t const budget = 512ULL * 1024 * 1024;
                 uint64_t const chunkSize = 1024ULL * 1024;
@@ -3236,8 +3235,8 @@ static void CWE15Report(NSString *source, NSDictionary<NSString *, NSMutableSet<
                     while (bytesScanned < budget && regions < 200000) {
                         vm_region_submap_info_data_64_t info;
                         mach_msg_type_number_t infoCount = VM_REGION_SUBMAP_INFO_COUNT_64;
-                        kern_return_t kr = mach_vm_region_recurse(task, &address, &size, &depth,
-                                                                  (vm_region_info_t)&info, &infoCount);
+                        kern_return_t kr = vm_region_recurse_64(task, &address, &size, &depth,
+                                                               (vm_region_recurse_info_t)&info, &infoCount);
                         if (kr != KERN_SUCCESS) break;
                         if (info.is_submap) { depth++; continue; }
                         regions++;
