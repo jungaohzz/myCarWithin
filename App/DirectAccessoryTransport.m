@@ -3316,10 +3316,10 @@ static void CWE15Report(NSString *source, NSDictionary<NSString *, NSMutableSet<
         CWCrashBreadcrumb([NSString stringWithFormat:@"写属性·%@·%@", level, key].UTF8String);
         ((void (*)(id, SEL, id, id))objc_msgSend)(self.client, NSSelectorFromString(name), properties, target);
         [self reportDiag:[NSString stringWithFormat:@"ACC 写属性 · %@ %@ = %@ → 调用完成", level, key, value]];
-        if (endpointLevel)
-            [self dumpObjectMethod:@"propertiesForEndpointWithUUID:" label:@"写后端点属性" argument:self.endpoint];
-        else
-            [self dumpObjectMethod:@"propertiesForConnectionWithUUID:" label:@"写后连接属性" argument:self.connection];
+        // 读回 getter（propertiesForEndpointWithUUID:/propertiesForConnectionWithUUID:）已删除：
+        // 守护进程状态残留时 getter 会返回裸值（如 0x130），系统 ARC 侧 objc_autoreleaseReturnValue
+        // 把它塞进主线程自动释放池，当前主队列块结束时弹池 objc_release(0x130) → SIGSEGV。
+        // 这就是 build 37/39/40 四次同签名崩溃的根因；读回证据已从完整运行的日志里采齐。
         return YES;
     } @catch (NSException *exception) {
         [self reportDiag:[NSString stringWithFormat:@"ACC 写属性 · %@ 异常 %@", level, exception.name]];
