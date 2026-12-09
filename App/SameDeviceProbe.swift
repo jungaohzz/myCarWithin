@@ -542,6 +542,11 @@ final class SameDeviceProbe {
                     DirectAccessoryTransport.logCoreAccessoriesXPCInterfaces { [weak self] message in
                         DispatchQueue.main.async { self?.onLog?(message) }
                     }
+                    // E16/E20：直呼 carPlayStartSessionForConnectionID + transport-server
+                    // 安全读回（同一窗口内 ACC 连接与端点 UUID 都还活着）。
+                    self.transport.attemptDirectCarPlaySessionStart { [weak self] message in
+                        DispatchQueue.main.async { self?.onLog?(message) }
+                    }
                     // E12：补 CarKit 侧配对记录（saveVehicle 写入实验）。
                     DirectAccessoryTransport.attemptVehiclePairingWrite { [weak self] message in
                         DispatchQueue.main.async { self?.onLog?(message) }

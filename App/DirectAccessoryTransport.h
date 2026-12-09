@@ -128,6 +128,13 @@ void CWCrashBreadcrumb(const char *crumb);
 /// entry-point inventories; accessoryd swallows 0x4301, but its protocol may
 /// carry a direct session entry.
 + (void)logCoreAccessoriesXPCInterfaces:(void (^)(NSString *message))log;
+/// E16/E20 (instance): call the never-tried direct session entry
+/// carPlayStartSessionForConnectionID:properties: on the ACCCarPlay instance (the
+/// channel E6 proved live and replying), and read back accessoryd's view of us
+/// (identifier/accessoryInfo/properties/authenticated) via the transport-server
+/// protocol's reply-block form — XPC-deserialized objects instead of the client
+/// getter whose raw values caused the build 37/39/40 crashes.
+- (void)attemptDirectCarPlaySessionStart:(void (^)(NSString *message))log;
 /// E12: write the missing CarKit-side pairing record. CoreAccessories'
 /// carplay.plist already archives us as a paired vehicle; CarKit's side is
 /// empty (allVehicles nil, plists absent) — likely the eligibility gate
