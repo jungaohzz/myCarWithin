@@ -3024,9 +3024,28 @@ static void CWE15Report(NSString *source, NSDictionary<NSString *, NSMutableSet<
         NSUUID *generation = self.generation;
         __weak DirectAccessoryTransport *weakSelf = self;
         // Transport callback signature: v32@?0@\"NSString\"8@\"NSString\"16@\"NSData\"24.
-        void (^handler)(NSString *, NSString *, NSData *) = ^(NSString *a, NSString *b, NSData *data) {
-            if (![data isKindOfClass:NSData.class] || data.length > 65536) return;
+        // 崩溃A同类补漏（build 39 两次崩溃：fault 0x130，pc 在 libobjc）：这是最后一个
+        // 还用 ARC 对象参数的守护进程回调块。会话间隔 <2 秒时 accessoryd 侧旧销毁未结算
+        // 完，数据回调的对象槽会送达裸标量（0x130）——第一行 isKindOfClass: 就对 0x130
+        // 发消息，SIGSEGV 发生在收数据块面包屑之前，所以两份崩溃日志的最后阶段都停在
+        // 上一条同步调用上。参数一律 void*，先过 CWIsPlausibleObject 闸门再当对象用。
+        void (^handler)(void *, void *, void *) = ^(void *endpointUUIDRaw, void *connectionUUIDRaw, void *dataRaw) {
+            CWCrashBreadcrumb("transport·收数据块前");
+            if (!CWIsPlausibleObject(dataRaw)) {
+                CWCrashBreadcrumb("transport·收数据块·裸值");
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    DirectAccessoryTransport *strongSelf = weakSelf;
+                    if (strongSelf.onDiagnostic)
+                        strongSelf.onDiagnostic([NSString stringWithFormat:
+                            @"ACC 数据回调 · 对象槽收到裸值（端点=%@，连接=%@，数据=%@），本块已丢弃——这就是 build 39 崩溃根因的现场证据",
+                            DescribeCallbackValue(endpointUUIDRaw), DescribeCallbackValue(connectionUUIDRaw),
+                            DescribeCallbackValue(dataRaw)]);
+                });
+                return;
+            }
             CWCrashBreadcrumb("transport·收数据块");
+            __unsafe_unretained NSData *data = (__bridge NSData *)dataRaw;
+            if (![data isKindOfClass:NSData.class] || data.length > 65536) return;
             NSData *copy = [data copy];
             dispatch_async(dispatch_get_main_queue(), ^{
                 CWCrashBreadcrumb("transport·投递数据块");
