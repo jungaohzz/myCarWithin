@@ -135,6 +135,31 @@ static void CWCrashAppendDecimal(CWCrashText *buffer, uint64_t value) {
     CWCrashAppend(buffer, text);
 }
 
+// Symbolicates one frame address with dladdr, for the signal handler. Six same-signature
+// crashes (37B/39/40/43, fault 0x130 in objc_release called from three unnamed app frames)
+// stayed unsymbolized because the .ips never left the device; dladdr answers "which
+// function" from inside the dying process instead. Not async-signal-safe by contract, so
+// the raw addresses are written first and this pass only adds information.
+static void CWCrashAppendSymbol(CWCrashText *buffer, uint64_t address) {
+    Dl_info info;
+    memset(&info, 0, sizeof(info));
+    if (dladdr((void *)(uintptr_t)address, &info) == 0) return;
+    if (info.dli_sname != NULL && info.dli_sname[0] != '\0') {
+        CWCrashAppend(buffer, info.dli_sname);
+        CWCrashAppend(buffer, "+");
+        CWCrashAppendHex(buffer, address - (uint64_t)(uintptr_t)info.dli_saddr);
+    } else if (info.dli_fname != NULL && info.dli_fname[0] != '\0') {
+        // Stripped or anonymous symbol: the image-relative offset is still offline-
+        // symbolizable against the .ipa from CI.
+        const char *slash = strrchr(info.dli_fname, '/');
+        CWCrashAppend(buffer, "(");
+        CWCrashAppend(buffer, slash ? slash + 1 : info.dli_fname);
+        CWCrashAppend(buffer, "+");
+        CWCrashAppendHex(buffer, address - (uint64_t)(uintptr_t)info.dli_fbase);
+        CWCrashAppend(buffer, ")");
+    }
+}
+
 static void CWCrashSignalHandler(int number, siginfo_t *info, void *context) {
     CWCrashText buffer;
     buffer.count = 0;
@@ -203,6 +228,29 @@ static void CWCrashSignalHandler(int number, siginfo_t *info, void *context) {
         if (CWCrashLogFD >= 0) {
             ssize_t written = write(CWCrashLogFD, tail.bytes, tail.count);
             (void)written;
+        }
+        // Second pass: the same frame chain, now as function names / image offsets.
+        // Written after the raw tail so a fault inside dladdr loses nothing already saved.
+        CWCrashText symbols;
+        symbols.count = 0;
+        CWCrashAppend(&symbols, "   符号 pc ");
+        CWCrashAppendSymbol(&symbols, pc);
+        CWCrashAppend(&symbols, " ← lr ");
+        CWCrashAppendSymbol(&symbols, lr);
+        uint64_t symbolPrevious = sp;
+        uint64_t symbolFrame = fp;
+        for (int depth = 0; depth < 16; depth++) {
+            if (symbolFrame == 0 || (symbolFrame & 0xF) != 0 || symbolFrame < symbolPrevious) break;
+            uint64_t *entry = (uint64_t *)(uintptr_t)symbolFrame;
+            CWCrashAppend(&symbols, " ← ");
+            CWCrashAppendSymbol(&symbols, entry[1]);
+            symbolPrevious = symbolFrame;
+            symbolFrame = entry[0];
+        }
+        CWCrashAppend(&symbols, "\n");
+        if (CWCrashLogFD >= 0) {
+            ssize_t symbolWritten = write(CWCrashLogFD, symbols.bytes, symbols.count);
+            (void)symbolWritten;
         }
     }
 #endif
@@ -3223,6 +3271,7 @@ static void CWE15Report(NSString *source, NSDictionary<NSString *, NSMutableSet<
                 vm_address_t address = 0;
                 vm_size_t size = 0;
                 natural_t depth = 0;
+                kern_return_t firstFailure = KERN_SUCCESS;
                 uint64_t const budget = 512ULL * 1024 * 1024;
                 uint64_t const chunkSize = 1024ULL * 1024;
                 uint64_t const giantLimit = 128ULL * 1024 * 1024;
@@ -3237,7 +3286,7 @@ static void CWE15Report(NSString *source, NSDictionary<NSString *, NSMutableSet<
                         mach_msg_type_number_t infoCount = VM_REGION_SUBMAP_INFO_COUNT_64;
                         kern_return_t kr = vm_region_recurse_64(task, &address, &size, &depth,
                                                                (vm_region_recurse_info_t)&info, &infoCount);
-                        if (kr != KERN_SUCCESS) break;
+                        if (kr != KERN_SUCCESS) { firstFailure = kr; break; }
                         if (info.is_submap) { depth++; continue; }
                         regions++;
                         if (regionsLogged < 40) {
@@ -3270,6 +3319,9 @@ static void CWE15Report(NSString *source, NSDictionary<NSString *, NSMutableSet<
                 log([NSString stringWithFormat:@"E15 考古 · 堆扫描完成：区域 %lu 个（可读 %lu、巨型跳过 %lu）、实读 %lu MB（%lu 块）",
                     (unsigned long)regions, (unsigned long)regionsReadable, (unsigned long)giantSkipped,
                     (unsigned long)(bytesScanned >> 20), (unsigned long)readChunks]);
+                if (firstFailure != KERN_SUCCESS)
+                    log([NSString stringWithFormat:@"E15 考古 · 区域枚举提前终止：vm_region_recurse_64 返回 %d——%s",
+                        (int)firstFailure, regions == 0 ? "第一次调用即失败（上次 0 区域之谜）" : "中途失败"]);
                 CWE15Report(@"carkitd堆", found, log, 8);
             }
         });

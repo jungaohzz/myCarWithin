@@ -569,6 +569,11 @@ final class SameDeviceProbe {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
                     guard let self, self.active, self.generation == run else { return }
                     self.transport.dumpConnectionState("首个 0x4301 后 5 秒")
+                    // E16/E20 提前：+30s 时 ACC 传输连接已死（E20 只收到 4099/4097），
+                    // transport-server 活着的窗口只有握手刚完成的这几秒。晚跑保留作对照。
+                    self.transport.attemptDirectCarPlaySessionStart { [weak self] message in
+                        DispatchQueue.main.async { self?.onLog?(message) }
+                    }
                 }
             }
             if !requested && expectsLocalControl {
