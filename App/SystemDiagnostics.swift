@@ -725,7 +725,7 @@ final class SystemDiagnostics: @unchecked Sendable {
             cursor = now
             polls += 1
             if polls % 5 == 0 {
-                record("\(tag)｜轮询心跳：已运行 \(Int(now.timeIntervalSince(start)) 秒，最近窗口 \(count) 条")
+                record("\(tag)｜轮询心跳：已运行 \(Int(now.timeIntervalSince(start))) 秒，最近窗口 \(count) 条")
             }
         }
     }

@@ -42,6 +42,7 @@
 - `@implementation` 不能嵌套在另一个 `@implementation` 里面——文件级另起一块（E13 的 NSNetService 回调类）。
 - 静态类型为 `id` 的变量不能点语法 `.class` → 用 `[obj class]`。
 - `dlopen` 失败路径把 `NSString *` 传进 `%s` 是错。
+- Swift 字符串插值里嵌套调用少一个右括号：`\(Int(now.timeIntervalSince(start)) 秒` 应为 `...start))) 秒`（build 47 唯一 error：`cannot find ')' to match opening '(' in string interpolation` + `unterminated string literal`）。**括号平衡脚本会剥掉字符串字面量，抓不到插值内部的括号错**——插值里套函数调用时逐个数右括号（开 `\(` 一层 + 内层调用各一层）。
 - 任何符号缺失宁可 `respondsToSelector:`/`HasMethod` 运行时守卫，也不要硬声明后直接调用。
 
 ## 5. 越权/私有 API 的既有结论（别重复踩）
