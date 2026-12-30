@@ -65,6 +65,14 @@ void CWCrashBreadcrumb(const char *crumb);
                                           deviceID:(NSString *)deviceID
                                               port:(NSUInteger)port
                                                log:(void (^)(NSString *message))log;
+/// fullLadder=NO：E14 post-restart re-ring, E0 control + one immediate E1 doorbell
+/// only (the 5-variant ladder never differed from the first ring across 20+ runs,
+/// and re-running it was the bulk of the +63→+84s tail).
++ (void)attemptCarKitSessionRequestWithDisplayName:(NSString *)displayName
+                                          deviceID:(NSString *)deviceID
+                                              port:(NSUInteger)port
+                                      fullLadder:(BOOL)fullLadder
+                                               log:(void (^)(NSString *message))log;
 /// One snapshot of CARSessionStatus.currentSession: @"nil" for no session,
 /// otherwise a description with session details; nil means CARSessionStatus is
 /// structurally unavailable on this OS (permanently — caller should stop polling).

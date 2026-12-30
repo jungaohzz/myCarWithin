@@ -705,15 +705,19 @@ final class SystemDiagnostics: @unchecked Sendable {
         }
     }
 
-    /// 近似 log stream：每 2 秒做一次小窗口反向扫描，窗口内条数有限，永远不阻塞在
-    /// 等待新条目上。每 10 秒记录一次轮询心跳，证明通道活着。
+    /// 近似 log stream：每 2 秒做一次小窗口反向扫描，窗口内条数有限，永不阻塞在
+    /// 等待新条目上。每 10 秒记录一次轮询心跳，证明通道活着。死线对齐：剩余时间
+    /// 不足 2 秒就只睡剩余量，sweep 自身耗时不再把 N 秒窗口拖成 N×1.15（build 44
+    /// 实测 60 秒轮询跑到 69 秒，streamLogs 整体 81 秒，是 12 项诊断的最后一项）。
     private func pollUnifiedLog(store: OSLogStore, predicate: NSPredicate, seconds: Int,
                                 tag: String, record: (String) -> Void) {
         let start = Date()
         var cursor = start
         var polls = 0
-        while Date().timeIntervalSince(start) < TimeInterval(seconds) {
-            Thread.sleep(forTimeInterval: 2)
+        while true {
+            let remaining = TimeInterval(seconds) - Date().timeIntervalSince(start)
+            if remaining <= 0 { break }
+            Thread.sleep(forTimeInterval: min(2, remaining))
             let now = Date()
             let window = max(1.0, now.timeIntervalSince(cursor))
             let count = sweepUnifiedLog(store: store, predicate: predicate, since: window,
@@ -721,7 +725,7 @@ final class SystemDiagnostics: @unchecked Sendable {
             cursor = now
             polls += 1
             if polls % 5 == 0 {
-                record("\(tag)｜轮询心跳：已运行 \(Int(now.timeIntervalSince(start))) 秒，最近窗口 \(count) 条")
+                record("\(tag)｜轮询心跳：已运行 \(Int(now.timeIntervalSince(start)) 秒，最近窗口 \(count) 条")
             }
         }
     }
@@ -814,7 +818,9 @@ final class SystemDiagnostics: @unchecked Sendable {
             defer { completion?() }
             AppLog.record("实时系统日志开始 · 约 \(seconds) 秒 · CarPlay 相关")
             if let store = openUnifiedLogStore() {
-                sweepUnifiedLog(store: store, predicate: Self.carPlayPredicate, since: 60,
+                // 入口只补会话启动前的 8 秒：+12 秒的 scan 已扫 300 秒历史，60 秒
+                // 入口窗是纯重复（OSLogStore 反向读 200 条实测要 12 秒，纯浪费）。
+                sweepUnifiedLog(store: store, predicate: Self.carPlayPredicate, since: 8,
                                 maxEntries: 200, tag: "实时系统日志(OSLogStore)") { AppLog.record($0) }
                 pollUnifiedLog(store: store, predicate: Self.carPlayPredicate, seconds: seconds,
                                tag: "实时系统日志(OSLogStore)") { AppLog.record($0) }

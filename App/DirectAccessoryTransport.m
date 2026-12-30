@@ -2151,6 +2151,18 @@ static void CWDumpLiveXPCProtocol(id connection, NSString *label, void (^log)(NS
                                           deviceID:(NSString *)deviceID
                                               port:(NSUInteger)port
                                                log:(void (^)(NSString *))log {
+    [self attemptCarKitSessionRequestWithDisplayName:displayName deviceID:deviceID
+                                                 port:port fullLadder:YES log:log];
+}
+/// fullLadder=NO：E14 重启后的复测版——只跑 E0 对照 + E1 单发按铃（2.5 秒即按，
+/// 不等五连电池的 7 秒间隔）。E2–E5 对同一个新守护进程的再测在 20+ 轮运行里从未
+/// 与首轮不同，整段五连是 +63→+84 秒尾巴的主体；单发保留"新守护进程答不答门铃"
+/// 这唯一还有信息量的答案。fullLadder=YES 时行为与旧版完全一致。
++ (void)attemptCarKitSessionRequestWithDisplayName:(NSString *)displayName
+                                          deviceID:(NSString *)deviceID
+                                              port:(NSUInteger)port
+                                      fullLadder:(BOOL)fullLadder
+                                               log:(void (^)(NSString *))log {
     if (!log) return;
     CWCrashBreadcrumb("CarKit·实验入口");
     @try {
@@ -2359,13 +2371,15 @@ static void CWDumpLiveXPCProtocol(id connection, NSString *label, void (^log)(NS
         // E0 对照组：只建连接装监听，不按铃。
         runExperiment(@"E0 对照（只连接不按铃）", @{}, NO);
         // E1 头号假设：publicKey 传 hex 字符串（类型终于对上属性声明）。
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(7 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        // 复测版 2.5 秒即按（五连的 7 秒间隔只为各变体归属清晰，单发无需等）。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((fullLadder ? 7.0 : 2.5) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             runExperiment(@"E1 hex公钥", @{ @"displayName": displayName ?: @"CarWithin",
                 @"deviceIdentifier": deviceID ?: @"", @"sourceVersion": @"1.0.0",
                 @"port": @(port), @"publicKey": publicKeyHex ?: @"" }, YES);
         });
         // E2：E1 + 模拟器标志（Xcode CarPlay 模拟器路径）。
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(14 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (!fullLadder) return;
             if (atomic_load(&CWCarKitCallbackSeen)) { log(@"CarKit 实验 · E1 已有回调，跳过 E2/E3"); return; }
             runExperiment(@"E2 hex公钥+模拟器", @{ @"displayName": displayName ?: @"CarWithin",
                 @"deviceIdentifier": deviceID ?: @"", @"sourceVersion": @"1.0.0",
@@ -2374,6 +2388,7 @@ static void CWDumpLiveXPCProtocol(id connection, NSString *label, void (^log)(NS
         });
         // E3：E1 + 系统真标识 + 509.11（守护进程校验“身份真实度”假设）。
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(21 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (!fullLadder) return;
             if (atomic_load(&CWCarKitCallbackSeen)) { log(@"CarKit 实验 · 已有回调，跳过 E3"); return; }
             runExperiment(@"E3 系统真标识", @{ @"displayName": displayName ?: @"CarWithin",
                 @"deviceIdentifier": @"00008110-000409DA0C63801E", @"sourceVersion": @"509.11",
@@ -2383,6 +2398,7 @@ static void CWDumpLiveXPCProtocol(id connection, NSString *label, void (^log)(NS
         // build 31 的 4099 是打在死连接上；这轮 E4 在 E3 之后 2 秒（连接 2 秒内无事件
         // 才说明活着），若有回调/连接死亡则跳过。reply 只按指针分类（崩溃纪律）。
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(23 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (!fullLadder) return;
             if (atomic_load(&CWCarKitCallbackSeen)) {
                 log(@"CarKit 守护进程调用 · 已有按门铃回调，跳过 E4 直连");
                 return;
@@ -2445,6 +2461,7 @@ static void CWDumpLiveXPCProtocol(id connection, NSString *label, void (^log)(NS
         });
         // E5：直连广告入口（带 reply，能拿错误码）——广告路径此前只调用无应答版。
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(27 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (!fullLadder) return;
             @try {
                 id e5Client = [[clientClass alloc] init];
                 [sessionObjects addObject:e5Client];
@@ -3121,9 +3138,9 @@ static void CWCarkitdReadback(NSString *phase, void (^log)(NSString *)) {
                         else
                             log(@"E14 重启实验 · 阶段2重启后 carkitd 未回来（重拉延迟；门铃的 XPC 会按需拉起）");
                         CWCarkitdReadback(@"阶段2重启后", log);
-                        log(@"E14 重启实验 · 对重启后的 carkitd 重新按门铃：回复与重启前门铃的对比就是资格是否被重启改变的直接答案");
+                        log(@"E14 重启实验 · 对重启后的 carkitd 重新按门铃（复测版：E0 对照 + E1 单发，五连电池不再重跑）：回复与重启前门铃的对比就是资格是否被重启改变的直接答案");
                         [self attemptCarKitSessionRequestWithDisplayName:@"CarWithin"
-                            deviceID:@"AA:58:FA:98:4F:61" port:7000 log:log];
+                            deviceID:@"AA:58:FA:98:4F:61" port:7000 fullLadder:NO log:log];
                     });
                 });
             });

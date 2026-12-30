@@ -1730,16 +1730,18 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 diagnostics.kickstartCarPlayDaemon { diagnostics.advanceRound(roundID) }
                 diagnostics.probeCarPlayXPC { diagnostics.advanceRound(roundID) }
                 diagnostics.selfConnectTest(port: port) { diagnostics.advanceRound(roundID) }
-                diagnostics.listenProbePorts([7001, 7002, 7100, 5000, 62078], seconds: 70) {
+                // 窗口 50 秒（原 70）：会话 45 秒收口、E14 复测 ~+56 秒结束，
+                // 70 秒窗口的后 25 秒在所有历史运行里零命中，纯等待。
+                diagnostics.listenProbePorts([7001, 7002, 7100, 5000, 62078], seconds: 50) {
                     diagnostics.advanceRound(roundID)
                 }
                 diagnostics.browseCarPlayServices(seconds: 25) { diagnostics.advanceRound(roundID) }
                 let loopback = UserDefaults.standard.object(forKey: "localLoopbackSession3") as? Bool ?? false
-                diagnostics.captureNetwork(interface: loopback ? "lo0" : "en0", seconds: 70) {
+                diagnostics.captureNetwork(interface: loopback ? "lo0" : "en0", seconds: 50) {
                     diagnostics.advanceRound(roundID)
                 }
-                diagnostics.streamLogs(seconds: 60) { diagnostics.advanceRound(roundID) }
-                diagnostics.listenDarwinNotifications(seconds: 70) { diagnostics.advanceRound(roundID) }
+                diagnostics.streamLogs(seconds: 55) { diagnostics.advanceRound(roundID) }
+                diagnostics.listenDarwinNotifications(seconds: 50) { diagnostics.advanceRound(roundID) }
                 diagnostics.udpProbe { diagnostics.advanceRound(roundID) }
                 diagnostics.mdnsQuery(names: ["_carplay._tcp.local", "_airplay._tcp.local", "_raop._tcp.local"],
                                       seconds: 5) { diagnostics.advanceRound(roundID) }
@@ -1752,7 +1754,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                         SystemDiagnostics.shared.advanceRound(roundID)
                     }
                 }
-                // 兜底：正常最长链路约 70 秒（并发队列下各窗口重叠，日志流与抓包并行），
+                // 兜底：正常最长链路约 60 秒（并发队列下各窗口重叠，日志流与抓包并行；
+                // build 44 实测 12/12 项在 +81 秒才收口，尾巴是 streamLogs 超支与
+                // E14 五连复测，两处都已压缩），
                 // 任何一项回调丢失时 160 秒强制收口并说明，避免界面永远停在等待。
                 DispatchQueue.main.asyncAfter(deadline: .now() + 160) { [weak self] in
                     guard let self, self.localDiagnosticsID == startupID else { return }
@@ -3330,7 +3334,7 @@ extension ReceiverViewController {
     }
 
     private func experimentSections() -> [SettingsSection] {
-        var sections = [SettingsSection("iOS 15 本机 CarPlay 实验", footer: "iAP2 握手与 0x4301 在 iOS 15.6 已全部成功，但系统 CarPlay 守护进程从不回连。这些开关逐项改变配件声明与 0x4301 的组合，用来定位守护进程的判定条件；修改后下一次启动本机 CarPlay 才生效，日志会记录实际组合。传输类型 3 对应 0x4300 里声明的值，8 为旧实验，失败都会自动回退 2。0x4301 标识回填：参数 3 改用 0x4300 里系统生成的标识（优先 MAC 样式）。ACC 自证：iAP2 认证通过后尝试把 CoreAccessories 的连接级认证标志置为已认证。端点 iAP2_Initialized 自填：配件识别被接受后向端点属性写入该键，看系统接受、拒绝还是忽略。属性变更回调注册：为若干 CarPlay 相关属性键注册 setHandler 回调，与委托是两条独立路径。显式 publish 连接：端点创建前单独发布连接。0x4302 StopSession 探测：0x4301 发出 7 秒后发一次停止请求，系统若有应答说明会话层存在。每次本机 CarPlay 启动还会：安装 ACC 委托探针并快照连接状态/属性/签名、尝试 kickstart carplayd、自测回连端口、抓包 70 秒、OSLogStore（本进程域，iOS 公开 API 读不到系统日志）与命令行双通道记录日志 60 秒、关键 CarKit 调用（会话请求/E16 直呼/E12 写配对/E20 读回）后再按子系统（carkit/carplay/accessor/iap）定向抓取苹果框架在我们进程里的自述行（框架回声，0 行同样记录）、XPC 探测候选守护进程、12 秒后扫描崩溃报告/偏好/launchctl/进程表/关键路径、launchd 任务清单、CarPlay 框架清单、候选二进制里的 4301/CarPlay 字符串、CoreAccessories 导出类与运行时转储、plist 里全部配件相关 MachServices（命中即真实连接握手）、内核进程表（libproc，ps 命令在 iOS 不存在）、本进程 entitlements 校验、/usr/libexec 与界面插件清单、偏好目录全量 CarPlay 域、Bonjour 浏览 _carplay/_airplay/_raop 广播、同时监听 7001/7002/7100/5000/62078 捕捉系统回连；task_for_pid 枚举 iapd/backboardd/SpringBoard 已加载的镜像、共享缓存里 CarPlay 框架是否存在、CarKit/CarPlay 框架的类枚举与方法列表（会话请求类是否随 15.6 发布）与 Info.plist 元数据、内核 TCP 套接字表原始快照、7000/49152/53000 等端口占用探测、配件 Keychain 组、iapd/carkit/AccessorySettings/蓝牙偏好域、70 秒 Darwin 会话通知监听（命中即证明有代码在发起会话）、UDP 套接字表与 5353/62078/7100 等端口占用、手写 mDNS PTR 查询（看线上有无应答方）、只读蓝牙状态（无线 CarPlay 的前置条件）、扩展守护进程镜像（bluetoothd/sharingd/mediaremoted/wifid）。连接类型 0–5 扫描会创建并销毁临时连接，映射这份 CoreAccessories 接受哪些连接类型；连接 iAP2_Initialized 自填在认证通过后向连接级属性写入。读取失败同样写入日志。", [
+        var sections = [SettingsSection("iOS 15 本机 CarPlay 实验", footer: "iAP2 握手与 0x4301 在 iOS 15.6 已全部成功，但系统 CarPlay 守护进程从不回连。这些开关逐项改变配件声明与 0x4301 的组合，用来定位守护进程的判定条件；修改后下一次启动本机 CarPlay 才生效，日志会记录实际组合。传输类型 3 对应 0x4300 里声明的值，8 为旧实验，失败都会自动回退 2。0x4301 标识回填：参数 3 改用 0x4300 里系统生成的标识（优先 MAC 样式）。ACC 自证：iAP2 认证通过后尝试把 CoreAccessories 的连接级认证标志置为已认证。端点 iAP2_Initialized 自填：配件识别被接受后向端点属性写入该键，看系统接受、拒绝还是忽略。属性变更回调注册：为若干 CarPlay 相关属性键注册 setHandler 回调，与委托是两条独立路径。显式 publish 连接：端点创建前单独发布连接。0x4302 StopSession 探测：0x4301 发出 7 秒后发一次停止请求，系统若有应答说明会话层存在。每次本机 CarPlay 启动还会：安装 ACC 委托探针并快照连接状态/属性/签名、尝试 kickstart carplayd、自测回连端口、抓包 50 秒、OSLogStore（本进程域，iOS 公开 API 读不到系统日志）与命令行双通道记录日志 55 秒、关键 CarKit 调用（会话请求/E16 直呼/E12 写配对/E20 读回）后再按子系统（carkit/carplay/accessor/iap）定向抓取苹果框架在我们进程里的自述行（框架回声，0 行同样记录）、XPC 探测候选守护进程、12 秒后扫描崩溃报告/偏好/launchctl/进程表/关键路径、launchd 任务清单、CarPlay 框架清单、候选二进制里的 4301/CarPlay 字符串、CoreAccessories 导出类与运行时转储、plist 里全部配件相关 MachServices（命中即真实连接握手）、内核进程表（libproc，ps 命令在 iOS 不存在）、本进程 entitlements 校验、/usr/libexec 与界面插件清单、偏好目录全量 CarPlay 域、Bonjour 浏览 _carplay/_airplay/_raop 广播、同时监听 7001/7002/7100/5000/62078 捕捉系统回连；task_for_pid 枚举 iapd/backboardd/SpringBoard 已加载的镜像、共享缓存里 CarPlay 框架是否存在、CarKit/CarPlay 框架的类枚举与方法列表（会话请求类是否随 15.6 发布）与 Info.plist 元数据、内核 TCP 套接字表原始快照、7000/49152/53000 等端口占用探测、配件 Keychain 组、iapd/carkit/AccessorySettings/蓝牙偏好域、50 秒 Darwin 会话通知监听（命中即证明有代码在发起会话；会话 45 秒收口后无历史命中）、UDP 套接字表与 5353/62078/7100 等端口占用、手写 mDNS PTR 查询（看线上有无应答方）、只读蓝牙状态（无线 CarPlay 的前置条件）、扩展守护进程镜像（bluetoothd/sharingd/mediaremoted/wifid）。连接类型 0–5 扫描会创建并销毁临时连接，映射这份 CoreAccessories 接受哪些连接类型；连接 iAP2_Initialized 自填在认证通过后向连接级属性写入。读取失败同样写入日志。", [
             .control("本机传输类型", icon: ("cable.connector", .systemIndigo), localTransportControl),
             .control("0x1D01 仅声明 Wi-Fi 传输", icon: ("wifi", .systemBlue), localWifiOnlySwitch),
             .control("0x4301 跳过 Wi-Fi 凭据", icon: ("key.slash", .systemOrange), localSkipWifiSwitch),
