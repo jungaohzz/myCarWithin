@@ -735,6 +735,35 @@ final class SystemDiagnostics: @unchecked Sendable {
         "IOHID", "HIDEvent", "hidReport", "keyboard", "button", "knob", "steering", "wheel",
         "mediaRemote", "iAP2", "accessory", "HID", "carplay")
 
+    /// E23 框架回声的谓词：只按子系统匹配，不按消息文本——carPlayPredicate 只认
+    /// 消息里含 "CarPlay" 的行，框架自述里不含该词的行（错误、拒绝、状态翻转）
+    /// 会漏。本进程自己打的行子系统为空，天然被排除，输出是纯框架视角。
+    private static let frameworkEchoPredicate = NSPredicate(
+        format: "subsystem CONTAINS[c] %@ OR subsystem CONTAINS[c] %@ OR subsystem CONTAINS[c] %@ OR subsystem CONTAINS[c] %@",
+        "carkit", "carplay", "accessor", "iap")
+
+    /// E23 框架回声：进程域 OSLogStore 能读到苹果框架代码在本进程里打的行
+    /// （build 44 日志第 734 行实锤：com.apple.carkit/General 的
+    /// "starting CarPlay Control advertising over USB"，非我方代码）。CarKit /
+    /// CoreAccessories 客户端 API 被调用时会在这些子系统下自述，含失败与拒绝。
+    /// 在关键调用后定点抓取，delay 秒缓冲给 XPC 回复与日志落盘；条数写入日志，
+    /// 0 行同样是证据（框架无话可说）。daemon 自己的日志不在本进程域，这条
+    /// 通道只覆盖"我们进程里框架侧说了什么"。走独立全局队列：captureQueue 被
+    /// streamLogs 的 60 秒轮询占着，asyncAfter 挂它会迟到。
+    func frameworkEcho(_ tag: String, since: TimeInterval, delay: TimeInterval = 0) {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) { [self] in
+            do {
+                let store = try OSLogStore(scope: .currentProcessIdentifier)
+                AppLog.record("框架回声·\(tag)｜抓取开始：窗口 \(Int(since)) 秒，子系统 carkit/carplay/accessor/iap，缓冲 \(Int(delay)) 秒")
+                let count = sweepUnifiedLog(store: store, predicate: Self.frameworkEchoPredicate, since: since,
+                                            maxEntries: 40, tag: "框架回声·\(tag)") { AppLog.record($0) }
+                AppLog.record("框架回声·\(tag)｜抓取结束：共 \(count) 行（0 行=框架侧本轮无自述）")
+            } catch {
+                AppLog.record("框架回声·\(tag)｜OSLogStore 打开失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
     // MARK: 统一日志（已发生的）
 
     private func scanUnifiedLog() {

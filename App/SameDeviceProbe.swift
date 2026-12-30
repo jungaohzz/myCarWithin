@@ -491,6 +491,9 @@ final class SameDeviceProbe {
                         self?.onLog?(message)
                     }
                 }
+                // E23 框架回声：CarKit 客户端代码在我们进程里、com.apple.carkit 等
+                // 子系统下自述（含拒绝/失败）——进程域读得到，按子系统过滤定点抓。
+                SystemDiagnostics.shared.frameworkEcho("CarKit会话请求后", since: 30, delay: 2)
                 // 按门铃后的系统侧回读：会话对象出现/消失的时刻是“门开没开”的最直接
                 // 证据。carkitd 拒绝并回滚可能只有几十毫秒，0.1 秒轮询给足余量
                 // （快于 0.1 秒的翻转还会由 CarKit 回调行兜底，两条独立通道）。
@@ -556,10 +559,16 @@ final class SameDeviceProbe {
                     self.transport.attemptDirectCarPlaySessionStart(systemIdentifier) { [weak self] message in
                         DispatchQueue.main.async { self?.onLog?(message) }
                     }
+                    // E23 框架回声：E16 直呼 CarKit/ACC 框架后的框架侧自述，XPC
+                    // 回复与日志落盘给 3 秒缓冲。
+                    SystemDiagnostics.shared.frameworkEcho("E16直呼后", since: 12, delay: 3)
                     // E12：补 CarKit 侧配对记录（saveVehicle 写入实验）。
                     DirectAccessoryTransport.attemptVehiclePairingWrite { [weak self] message in
                         DispatchQueue.main.async { self?.onLog?(message) }
                     }
+                    // E12 的 fetch/save 在几秒后才发生，回声窗口给到 8 秒缓冲、
+                    // since 盖住 E16 起的整段。
+                    SystemDiagnostics.shared.frameworkEcho("E12写配对后", since: 18, delay: 8)
                     // E14/E15/E21 也在这最后一扇守卫窗里排队：E14 内部先等 12 秒才动手杀
                     // carkitd（E12 的 fetch/save 回复到齐之后），各阶段全部排在会话
                     // finish 的 generation 换代之后——不受影响；E15/E21 磁盘扫描立刻跑。
@@ -602,6 +611,9 @@ final class SameDeviceProbe {
                     self.transport.attemptTransportServerReadback { [weak self] message in
                         DispatchQueue.main.async { self?.onLog?(message) }
                     }
+                    // E23 框架回声：E20 单读回后的框架侧反应（链路死亡/存活时
+                    // CoreAccessories 客户端日志会不同）。
+                    SystemDiagnostics.shared.frameworkEcho("E20读回后", since: 14, delay: 3)
                 }
             }
             if experimentStopSession {
