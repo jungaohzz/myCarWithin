@@ -1262,6 +1262,73 @@ static NSString *CWClassSurface(Class cls) {
         }
     });
 }
+// ---- E22：合法 CarPlay 客户端的 entitlements ----
+// carkitd/accessoryd 对我们全部主动拒（连接中断/4097/pid 不变）。Apple 守护进程拒
+// 客户端最标准的理由是 audit token / 私有 entitlement 检查。跑着的进程里找合法
+// CarPlay 客户端（SpringBoard=CarPlay 界面宿主等），proc_pidpath 拿真实二进制路径
+// 再 dump 签名权利——它们持有而我们没有的 CarPlay 相关键，就是候选准入钥匙
+// （TrollStore 注入文件可加键复测）。
++ (void)logCarPlayClientEntitlements:(void (^)(NSString *))log {
+    if (!log) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *security = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY);
+        typedef OSStatus (*CWStaticCodeCreateFn)(CFURLRef, uint32_t, void **);
+        typedef OSStatus (*CWSigningInfoFn)(void *, uint32_t, CFDictionaryRef *);
+        CWStaticCodeCreateFn create = security ? (CWStaticCodeCreateFn)dlsym(security, "SecStaticCodeCreateWithPath") : NULL;
+        CWSigningInfoFn copyInfo = security ? (CWSigningInfoFn)dlsym(security, "SecCodeCopySigningInformation") : NULL;
+        if (!create || !copyInfo) { log(@"E22 客户端权利 · SecCode 符号不可用"); return; }
+        NSMutableSet<NSString *> *paths = [NSMutableSet set];
+        for (NSDictionary *row in [self processSnapshot]) {
+            NSString *name = [(row[@"name"] ?: @"") lowercaseString];
+            if (![name containsString:@"carplay"] && ![name containsString:@"springboard"]) continue;
+            NSString *path = row[@"path"];
+            if (![path isKindOfClass:NSString.class] || !path.length) continue;
+            log([NSString stringWithFormat:@"E22 客户端权利 · 进程 %@（pid %@）→ %@", row[@"name"], row[@"pid"], path]);
+            [paths addObject:path];
+        }
+        if (paths.count == 0) log(@"E22 客户端权利 · 没有名字带 carplay/SpringBoard 的进程在跑");
+        for (NSString *path in [paths allObjects]) {
+            void *code = NULL;
+            OSStatus status = create((__bridge CFURLRef)[NSURL fileURLWithPath:path], 0, &code);
+            if (status != 0 || !code) {
+                log([NSString stringWithFormat:@"E22 客户端权利 · %@：SecStaticCode 失败 %d", path.lastPathComponent, (int)status]);
+                continue;
+            }
+            CFDictionaryRef info = NULL;
+            status = copyInfo(code, 2 /* kSecCSSigningInformation */, &info);
+            if (status != 0 || !info) {
+                log([NSString stringWithFormat:@"E22 客户端权利 · %@：签名信息失败 %d", path.lastPathComponent, (int)status]);
+                CFRelease(code);
+                continue;
+            }
+            NSDictionary *dict = (__bridge_transfer NSDictionary *)info;
+            NSDictionary *entitlements = dict[@"entitlements"];
+            if (![entitlements isKindOfClass:NSDictionary.class]) {
+                log([NSString stringWithFormat:@"E22 客户端权利 · %@：entitlements 不是字典（%@，签名字典键：%@）",
+                    path.lastPathComponent, entitlements ? NSStringFromClass(entitlements.class) : @"nil",
+                    [[dict allKeys] componentsJoinedByString:@" "]]);
+                CFRelease(code);
+                continue;
+            }
+            NSMutableString *matched = [NSMutableString string];
+            NSUInteger total = 0;
+            for (NSString *key in entitlements) {
+                if (![key isKindOfClass:NSString.class]) continue;
+                total++;
+                NSString *lower = key.lowercaseString;
+                if ([lower containsString:@"car"] || [lower containsString:@"play"]
+                    || [lower containsString:@"access"] || [lower containsString:@"iap"]) {
+                    [matched appendFormat:@"%@=%@ ", key, entitlements[key]];
+                    if (matched.length > 900) break;
+                }
+            }
+            log([NSString stringWithFormat:@"E22 客户端权利 · %@：entitlements 共 %lu 个，Car/Play 相关：%@",
+                path.lastPathComponent, (unsigned long)total, matched.length > 0 ? matched : @"（无）"]);
+            CFRelease(code);
+        }
+    });
+}
 
 // ---- CarKit 私有 API 会话请求 ----
 // 15.6 的 CarKit 框架带着完整会话请求层（CARSessionRequestClient/Host/Agent，框架类
@@ -1811,101 +1878,24 @@ static void CWDumpLiveXPCProtocol(id connection, NSString *label, void (^log)(NS
         log([NSString stringWithFormat:@"E10/E11 活连接协议 · 异常 %@：%@", exception.name, exception.reason]);
     }
 }
-// ---- E16/E20：直呼会话入口 + transport-server 安全读回 ----
+// ---- E16：直呼会话入口（build 45 起单独跑）----
 // E11 协议清单里唯一没试过的写动作是 carPlayStartSessionForConnectionID:properties:
 // （v36@0:8I16@20@?28——ConnectionID 是 uint32，不是 UUID 字符串）。E6 预言机已证
 // ACCCarPlayService 的 XPC 通道活着并会回复，那就直接问它要会话，绕过 accessoryd
-// 不翻译 0x4301 的死路。E20 同理：identifier/accessoryInfo/propertiesFor* 走
-// transport-server 的协议回复块形式——回复是 XPC 反序列化后的真对象，不会像客户端
-// getter 那样把裸值塞进主线程自动释放池（那是 build 37/39/40 四次同签名崩溃的
-// 根因，build 41 已把热路径读回删干净）。
-static id CWE20IdentifierResult = nil; // E20 的 identifier 回复落点，E16 二轮取用。
-- (void)attemptDirectCarPlaySessionStart:(void (^)(NSString *))log {
+// 不翻译 0x4301 的死路。
+// build 44 四组 ACK 对照定案：旧 E20 的 6 连呼（走共享 serverConnection 的 proxy，
+// NSString UUID 参数）一跑就掐死 transport-server 连接——b40 无电池时 0x4301 全程
+// 链路 ACK、b43(+30s)/b44(+5s) 的 ACK 分别止于电池执行时刻。6 连呼整体退役，
+// 换成 +40 秒的一次 NSUUID 单读回（attemptTransportServerReadback）；E16 单独跑，
+// 链路死活即 E16 清白与否的直接 A/B。
+- (void)attemptDirectCarPlaySessionStart:(nullable NSString *)systemIdentifier log:(void (^)(NSString *))log {
     if (!log) return;
     CWCrashBreadcrumb("CarKit·E16直呼");
     @try {
         [[NSBundle bundleWithPath:@"/System/Library/PrivateFrameworks/CoreAccessories.framework"] load];
-        // E20：accessoryd 视角里的我们（它到底记了我们什么）。
-        Class clientClass = ACCClientClass();
-        if (!clientClass || ![clientClass respondsToSelector:NSSelectorFromString(@"sharedClient")]) {
-            log(@"E20 安全读回 · ACCTransportClient 不可用");
-        } else {
-            __unsafe_unretained id client = ((id (*)(id, SEL))objc_msgSend)(clientClass, NSSelectorFromString(@"sharedClient"));
-            __unsafe_unretained id serverConnection = [client respondsToSelector:NSSelectorFromString(@"serverConnection")]
-                ? ((id (*)(id, SEL))objc_msgSend)(client, NSSelectorFromString(@"serverConnection")) : nil;
-            log([NSString stringWithFormat:@"E20 安全读回 · serverConnection = %@", CWPointerDescribe(serverConnection)]);
-            if (CWIsPlausibleObject((__bridge void *)serverConnection)) {
-                SEL interfaceSel = NSSelectorFromString(@"remoteObjectInterface");
-                __unsafe_unretained id remoteInterface = [serverConnection respondsToSelector:interfaceSel]
-                    ? ((id (*)(id, SEL))objc_msgSend)(serverConnection, interfaceSel) : nil;
-                Protocol *serverProtocol = (CWIsPlausibleObject((__bridge void *)remoteInterface)
-                    && [remoteInterface respondsToSelector:NSSelectorFromString(@"protocol")])
-                    ? ((Protocol *(*)(id, SEL))objc_msgSend)(remoteInterface, NSSelectorFromString(@"protocol")) : NULL;
-                SEL proxySel = NSSelectorFromString(@"remoteObjectProxyWithErrorHandler:");
-                if (!serverProtocol) {
-                    log(@"E20 安全读回 · 协议不可读，跳过 proxy 调用");
-                } else if (![serverConnection respondsToSelector:proxySel]) {
-                    log(@"E20 安全读回 · 无 remoteObjectProxyWithErrorHandler:，跳过");
-                } else {
-                    id proxy = ((id (*)(id, SEL, id))objc_msgSend)(serverConnection, proxySel, ^(void *error) {
-                        CWCrashBreadcrumb("CarKit·E20错误回调");
-                        log([NSString stringWithFormat:@"E20 安全读回 · XPC 错误 %@", CWDescribeReplyArg(error)]);
-                    });
-                    if (!CWIsPlausibleObject((__bridge void *)proxy)) {
-                        log(@"E20 安全读回 · proxy 是裸值，跳过");
-                    } else {
-                        for (NSArray *call in @[
-                            @[@"identifierForConnectionWithUUID:withReply:", @"连接 identifier"],
-                            @[@"accessoryInfoForConnectionWithUUID:withReply:", @"连接 accessoryInfo"],
-                            @[@"propertiesForConnectionWithUUID:withReply:", @"连接 properties"],
-                            @[@"isConnectionAuthenticatedForUUID:withReply:", @"连接是否已认证"],
-                            @[@"accessoryInfoForEndpointWithUUID:withReply:", @"端点 accessoryInfo"],
-                            @[@"propertiesForEndpointWithUUID:withReply:", @"端点 properties"],
-                        ]) {
-                            NSString *selectorName = call[0];
-                            NSString *label = call[1];
-                            NSString *uuid = [selectorName containsString:@"Endpoint"] ? self.endpoint : self.connection;
-                            if (![uuid isKindOfClass:NSString.class] || !uuid.length) {
-                                log([NSString stringWithFormat:@"E20 安全读回 · %@：%@ UUID 缺失（会话已收尾？），跳过", label, [selectorName containsString:@"Endpoint"] ? @"端点" : @"连接"]);
-                                continue;
-                            }
-                            SEL sel = NSSelectorFromString(selectorName);
-                            struct objc_method_description desc = protocol_getMethodDescription(serverProtocol, sel, YES, YES);
-                            if (!desc.types) desc = protocol_getMethodDescription(serverProtocol, sel, NO, YES);
-                            if (!desc.types) { log([NSString stringWithFormat:@"E20 安全读回 · %@：协议里没有", label]); continue; }
-                            NSMethodSignature *signature = [NSMethodSignature signatureWithObjCTypes:desc.types];
-                            if (!signature || signature.numberOfArguments < 4) { log([NSString stringWithFormat:@"E20 安全读回 · %@：签名不可用", label]); continue; }
-                            void (^reply)(void *, void *) = ^(void *first, void *second) {
-                                CWCrashBreadcrumb("CarKit·E20回复块");
-                                // identifier 回复是 E16 连接号的最大候选来源，存下来给 4 秒后的二轮用。
-                                if ([selectorName isEqualToString:@"identifierForConnectionWithUUID:withReply:"] && first)
-                                    CWE20IdentifierResult = CWIsPlausibleObject(first)
-                                        ? ((__bridge id)first) : [NSNumber numberWithUnsignedLong:(uintptr_t)first];
-                                log([NSString stringWithFormat:@"E20 安全读回回复 · %@（%@）：第1参 %@，第2参 %@",
-                                    label, uuid, CWDescribeReplyArg(first), CWDescribeReplyArg(second)]);
-                            };
-                            NSInvocation *invocation = [NSInvocation invocationWithMethodSignature:signature];
-                            invocation.target = proxy;
-                            invocation.selector = sel;
-                            [invocation setArgument:&uuid atIndex:2];
-                            [invocation setArgument:&reply atIndex:3];
-                            [invocation retainArguments];
-                            @try {
-                                [invocation invoke];
-                                log([NSString stringWithFormat:@"E20 安全读回 · %@（%@）已发出", label, uuid]);
-                            } @catch (NSException *exception) {
-                                log([NSString stringWithFormat:@"E20 安全读回 · %@ 异常 %@", label, exception.name]);
-                            }
-                        }
-                    }
-                }
-            } else if (serverConnection) {
-                log(@"E20 安全读回 · serverConnection 是裸值，跳过");
-            }
-        }
         // E16：ACCCarPlay 实例直呼会话入口。withReply: 变体优先（有回复才有证据），
-        // 实例若只实现两参版就退回两参版。ConnectionID 先扫 0–3，4 秒后二轮用
-        // E20 存下的 identifier 再试一次。
+        // 实例若只实现两参版就退回两参版。ConnectionID 先扫 0–3，4 秒后二轮带属性
+        // 字典再试一次。
         Class carPlayClass = NSClassFromString(@"ACCCarPlay");
         if (!carPlayClass) { log(@"E16 直呼 · ACCCarPlay 类缺失"); return; }
         id carPlay = nil;
@@ -1958,33 +1948,24 @@ static id CWE20IdentifierResult = nil; // E20 的 identifier 回复落点，E16 
                 log([NSString stringWithFormat:@"E16 直呼 · ConnectionID=%u 异常 %@", candidate, exception.name]);
             }
         }
-        // 二轮（+4 秒）：E20 的 identifier 到手后按它再呼一次，带属性字典。
+        // 二轮（+4 秒）：带属性字典再呼一次。identifier 不再依赖 E20 读回（6 连呼已
+        // 整体退役），直接用 0x4300 系统生成标识（MAC 风格优先，收到 0x4300 时传入）。
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            uint32_t identifier = 0;
-            BOOL haveIdentifier = NO;
-            if ([CWE20IdentifierResult isKindOfClass:NSNumber.class]) {
-                identifier = [(NSNumber *)CWE20IdentifierResult unsignedIntValue];
-                haveIdentifier = identifier != 0;
-                log([NSString stringWithFormat:@"E16 直呼二轮 · E20 identifier = 数值 %u", identifier]);
-            } else if ([CWE20IdentifierResult isKindOfClass:NSString.class]) {
-                NSString *text = (NSString *)CWE20IdentifierResult;
-                identifier = (uint32_t)strtoul(text.UTF8String, NULL, 10);
-                haveIdentifier = identifier != 0;
-                log([NSString stringWithFormat:@"E16 直呼二轮 · E20 identifier = 字符串“%@”（按 10 进制转成 %u）", text, identifier]);
-            } else {
-                log(@"E16 直呼二轮 · E20 identifier 未回（或不可用），只补属性字典变体");
-            }
-            NSArray *candidates = haveIdentifier ? @[@(identifier), @0] : @[@0];
+            NSArray *candidates = @[@0];
             for (NSNumber *candidateNumber in candidates) {
                 uint32_t candidate = candidateNumber.unsignedIntValue;
                 // 属性字典带上配对记录里已有的字段（name/bluetoothAddress/carplayWiFiUUID），
-                // 值取自 com.apple.carplay.plist 已存档的同一条记录。
-                NSDictionary *properties = @{
+                // 值取自 com.apple.carplay.plist 已存档的同一条记录；identifier 加 0x4300
+                // 系统生成标识——accessoryd 自己通告的值，比我们自造的 AA:58:… 更像
+                // 它期待的字段。
+                NSMutableDictionary *properties = [@{
                     @"name": @"CarWithin",
                     @"bluetoothAddress": @"AA:58:FA:98:4F:61",
                     @"carplayWiFiUUID": @"C27A1FCF-8E2B-46D8-9680-EABB902CF37A",
-                };
+                } mutableCopy];
+                if ([systemIdentifier isKindOfClass:NSString.class] && systemIdentifier.length)
+                    properties[@"identifier"] = systemIdentifier;
                 NSInvocation *invocation = [NSInvocation invocationWithMethodSignature:signature];
                 invocation.target = carPlay;
                 invocation.selector = NSSelectorFromString(useName);
@@ -2011,7 +1992,79 @@ static id CWE20IdentifierResult = nil; // E20 的 identifier 回复落点，E16 
             }
         });
     } @catch (NSException *exception) {
-        log([NSString stringWithFormat:@"E16/E20 直呼 · 异常 %@：%@", exception.name, exception.reason]);
+        log([NSString stringWithFormat:@"E16 直呼 · 异常 %@：%@", exception.name, exception.reason]);
+    }
+}
+// ---- E20（build 45 收敛版）：一次 transport-server 读回，NSUUID 参数 ----
+// 旧 E20 的 6 连呼一跑就掐死共享连接（四组 ACK 对照定案），头号假设=NSString
+// UUID 在服务端按 NSUUID 解码失败。这里只呼一次 propertiesForConnectionWithUUID:
+// 且参数用真 NSUUID：定在 +40 秒（0x4301/0x4302 全部发完，就算它仍掐线也零损失）；
+// 心跳显示连接活着时它若回数据，假设验证与 accessoryd 视角一次全赢；若回
+// 4097/4099 且心跳原本是活的，说明单呼也能杀线——掐线与参数类型无关。
+- (void)attemptTransportServerReadback:(void (^)(NSString *))log {
+    if (!log) return;
+    CWCrashBreadcrumb("CarKit·E20单读回");
+    @try {
+        if (![self.connection isKindOfClass:NSString.class] || !self.connection.length) {
+            log(@"E20 单读回 · 连接 UUID 不在（会话已收尾？），跳过");
+            return;
+        }
+        NSUUID *connectionUUID = [[NSUUID alloc] initWithUUIDString:self.connection];
+        if (!connectionUUID) {
+            log([NSString stringWithFormat:@"E20 单读回 · 连接字符串“%@”不是合法 UUID，跳过", self.connection]);
+            return;
+        }
+        Class clientClass = ACCClientClass();
+        if (!clientClass || ![clientClass respondsToSelector:NSSelectorFromString(@"sharedClient")]) {
+            log(@"E20 单读回 · ACCTransportClient 不可用");
+            return;
+        }
+        __unsafe_unretained id client = ((id (*)(id, SEL))objc_msgSend)(clientClass, NSSelectorFromString(@"sharedClient"));
+        __unsafe_unretained id serverConnection = [client respondsToSelector:NSSelectorFromString(@"serverConnection")]
+            ? ((id (*)(id, SEL))objc_msgSend)(client, NSSelectorFromString(@"serverConnection")) : nil;
+        if (!CWIsPlausibleObject((__bridge void *)serverConnection)) {
+            log([NSString stringWithFormat:@"E20 单读回 · serverConnection 不可用（%@），跳过", CWPointerDescribe(serverConnection)]);
+            return;
+        }
+        SEL interfaceSel = NSSelectorFromString(@"remoteObjectInterface");
+        __unsafe_unretained id remoteInterface = [serverConnection respondsToSelector:interfaceSel]
+            ? ((id (*)(id, SEL))objc_msgSend)(serverConnection, interfaceSel) : nil;
+        Protocol *serverProtocol = (CWIsPlausibleObject((__bridge void *)remoteInterface)
+            && [remoteInterface respondsToSelector:NSSelectorFromString(@"protocol")])
+            ? ((Protocol *(*)(id, SEL))objc_msgSend)(remoteInterface, NSSelectorFromString(@"protocol")) : NULL;
+        SEL proxySel = NSSelectorFromString(@"remoteObjectProxyWithErrorHandler:");
+        if (!serverProtocol) { log(@"E20 单读回 · 协议不可读，跳过"); return; }
+        if (![serverConnection respondsToSelector:proxySel]) { log(@"E20 单读回 · 无 remoteObjectProxyWithErrorHandler:，跳过"); return; }
+        id proxy = ((id (*)(id, SEL, id))objc_msgSend)(serverConnection, proxySel, ^(void *error) {
+            CWCrashBreadcrumb("CarKit·E20单读回错误");
+            log([NSString stringWithFormat:@"E20 单读回 · XPC 错误 %@", CWDescribeReplyArg(error)]);
+        });
+        if (!CWIsPlausibleObject((__bridge void *)proxy)) { log(@"E20 单读回 · proxy 是裸值，跳过"); return; }
+        SEL sel = NSSelectorFromString(@"propertiesForConnectionWithUUID:withReply:");
+        struct objc_method_description desc = protocol_getMethodDescription(serverProtocol, sel, YES, YES);
+        if (!desc.types) desc = protocol_getMethodDescription(serverProtocol, sel, NO, YES);
+        if (!desc.types) { log(@"E20 单读回 · 协议里没有 propertiesForConnectionWithUUID:withReply:"); return; }
+        NSMethodSignature *signature = [NSMethodSignature signatureWithObjCTypes:desc.types];
+        if (!signature || signature.numberOfArguments < 4) { log(@"E20 单读回 · 签名不可用"); return; }
+        void (^reply)(void *, void *) = ^(void *first, void *second) {
+            CWCrashBreadcrumb("CarKit·E20单读回回复块");
+            log([NSString stringWithFormat:@"E20 单读回回复 · 连接 properties：第1参 %@，第2参 %@",
+                CWDescribeReplyArg(first), CWDescribeReplyArg(second)]);
+        };
+        NSInvocation *invocation = [NSInvocation invocationWithMethodSignature:signature];
+        invocation.target = proxy;
+        invocation.selector = sel;
+        [invocation setArgument:&connectionUUID atIndex:2];
+        [invocation setArgument:&reply atIndex:3];
+        [invocation retainArguments];
+        @try {
+            [invocation invoke];
+            log([NSString stringWithFormat:@"E20 单读回 · propertiesForConnectionWithUUID（NSUUID %@）已发出", connectionUUID.UUIDString]);
+        } @catch (NSException *exception) {
+            log([NSString stringWithFormat:@"E20 单读回 · 异常 %@", exception.name]);
+        }
+    } @catch (NSException *exception) {
+        log([NSString stringWithFormat:@"E20 单读回 · 外层异常 %@：%@", exception.name, exception.reason]);
     }
 }
 // ---- E9：参考 PoC 的 entitlements 对比 ----
@@ -3019,51 +3072,9 @@ static void CWCarkitdReadback(NSString *phase, void (^log)(NSString *)) {
     }
 }
 
-static void CWWriteMirroredVehicleRecord(void (^log)(NSString *)) {
-    // 镜像 CoreAccessories 侧已存档的记录结构（build 34 证据：pairings 字典、
-    // 60A46596-… 键、name/bluetoothAddress/carplayWiFiUUID + 三个 supports 开关）。
-    NSDictionary *record = @{
-        @"name": @"CarWithin",
-        @"bluetoothAddress": @"AA:58:FA:98:4F:61",
-        @"carplayWiFiUUID": @"C27A1FCF-8E2B-46D8-9680-EABB902CF37A",
-        @"supportsStartSessionRequest": @YES,
-        @"supportsUSBCarPlay": @YES,
-        @"supportsWirelessCarPlay": @YES,
-    };
-    NSDictionary *root = @{@"pairings": @{
-        @"60A46596-927A-40BF-B35A-AE420CB3B618": record,
-    }};
-    // E15 考古（build 39/40）：carkitd 二进制内嵌 com.apple.carplay.pairings 存储域名
-    // （还带“posting pairings changed”日志串）——这才是它真正读的配对域，此前
-    // 只写过 carkitd.plist/CarKit 目录（我们自造的位置）。记录同时按 UUID 键和
-    // 证书序列号键各放一份：isCarPlayPairedWithCertSerial 按序列号查，哪种键对上
-    // 哪种就是对的。
-    NSString *serialHex = CWCertSerialHexFromBundledLeaf();
-    NSDictionary *pairingsRoot = @{@"pairings": (serialHex.length
-        ? @{ @"60A46596-927A-40BF-B35A-AE420CB3B618": record, serialHex: record }
-        : @{ @"60A46596-927A-40BF-B35A-AE420CB3B618": record })};
-    NSFileManager *manager = [NSFileManager defaultManager];
-    NSString *carKitDir = @"/var/mobile/Library/CarKit";
-    NSString *pairingsPath = @"/var/mobile/Library/Preferences/com.apple.carplay.pairings.plist";
-    if (![NSDictionary dictionaryWithContentsOfFile:pairingsPath])
-        log(@"E14 镜像写入 · com.apple.carplay.pairings.plist 目前不存在（carkitd 的配对域是空的——与 E6 oracle 恒回“数值 6”互证）");
-    NSError *error = nil;
-    BOOL dirOK = [manager createDirectoryAtPath:carKitDir withIntermediateDirectories:YES attributes:nil error:&error];
-    log([NSString stringWithFormat:@"E14 镜像写入 · %@ %@（no-sandbox 写权限的证据）",
-        carKitDir, dirOK ? @"目录已建" : [NSString stringWithFormat:@"建目录失败：%@", error.localizedDescription]]);
-    for (NSString *path in @[pairingsPath,
-                             @"/var/mobile/Library/Preferences/com.apple.carkitd.plist",
-                             [carKitDir stringByAppendingPathComponent:@"com.apple.CarKit.plist"]]) {
-        NSDictionary *payload = [path isEqualToString:pairingsPath] ? pairingsRoot : root;
-        BOOL ok = [payload writeToFile:path atomically:YES];
-        log([NSString stringWithFormat:@"E14 镜像写入 · %@ %@", path, ok ? @"已写入" : @"写入失败"]);
-    }
-    // 写完广播：carkitd 字符串里可见 com.apple.carkit.capabilities-changed 与
-    // “posting pairings changed”，通知名猜两个候选（错名只是空广播，无害）。
-    notify_post("com.apple.carkit.capabilities-changed");
-    notify_post("com.apple.carkit.pairings-changed");
-    log(@"E14 镜像写入 · 已广播 com.apple.carkit.capabilities-changed / pairings-changed");
-}
+// E17 镜像写入已退役（build 45）：pairings.plist 落盘 20 天、扛过手机重启与
+// carkitd 全新启动，allVehicles 仍 nil、oracle 仍“数值 6”——carkitd 根本不读
+// 我们写的文件，写入本身不再是证据。
 
 + (void)restartCarkitdAndReprobe:(void (^)(NSString *))log {
     CWCrashBreadcrumb("E14·重启实验");
@@ -3084,8 +3095,7 @@ static void CWWriteMirroredVehicleRecord(void (^log)(NSString *)) {
             }
             CWCarkitdReadback(@"阶段1重启后", log);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                log(@"E14 重启实验 · 阶段2：镜像记录写进 CarKit 侧候选存储，再杀一次看重读结果");
-                CWWriteMirroredVehicleRecord(log);
+                log(@"E14 重启实验 · 阶段2：再杀一次看重读结果（镜像写入已退役——20 天自然实验证明 carkitd 不读我们写的文件）");
                 pid_t second = CWFindPID(@"carkitd");
                 if (second > 0) {
                     log([NSString stringWithFormat:@"E14 重启实验 · 阶段2 杀 pid=%d：%@", (int)second, CWKillDaemon(second, log)]);
@@ -3129,10 +3139,12 @@ static NSArray<NSString *> *CWE15StoreKeywords(void) {
              @"isCarPlayPaired", @"CRPairedVehicle", @"saveVehicle", @"vehicleForBluetoothAddress",
              @"carplay-ctrl", @"pairings"];
 }
-// 堆扫描找的是“它此刻记着我们的什么”：标识、字段名、被拒绝的痕迹。
-static NSArray<NSString *> *CWE15HeapKeywords(void) {
-    return @[@"CarWithin", @"hanlinzhou", @"SameDeviceCarPlayPoC", @"AA:58:FA:98", @"C27A1FCF",
-             @"carplayWiFiUUID", @"bluetoothAddress", @"com.apple.carkit"];
+// E21 关键字族：accessoryd/ACCCarPlayService 的会话层入口与 CarPlay 相关键。
+// E10 协议清单证这些选择器串真实存在于 accessoryd；命中上下文就是处理器现场。
+static NSArray<NSString *> *CWE21SessionKeywords(void) {
+    return @[@"carPlayStartSession", @"SessionRequest", @"CarPlayAvailable", @"CarPlayTransport",
+             @"supportsCarPlay", @"carplay-ctrl", @"identifierForConnection", @"propertiesForConnection",
+             @"setConnectionAuthenticated", @"pairings", @"carplayWiFiUUID", @"bluetoothAddress"];
 }
 static NSString *CWASCIIRunAt(const uint8_t *bytes, size_t length, size_t hit) {
     size_t begin = hit;
@@ -3190,9 +3202,9 @@ static void CWE15Report(NSString *source, NSDictionary<NSString *, NSMutableSet<
     if (total == 0) log([NSString stringWithFormat:@"E15 考古 · %@ 零命中", source]);
 }
 
-+ (void)carkitdMemoryAndStringArchaeology:(void (^)(NSString *))log {
++ (void)daemonBinaryArchaeology:(void (^)(NSString *))log {
     CWCrashBreadcrumb("E15·考古");
-    log(@"E15 考古 · 开始：磁盘串扫描立刻跑；堆扫描内部等 24 秒（E14 的第二次重启与重新按门铃之后，堆里可能有刚被拒绝的痕迹）");
+    log(@"E15 考古 · 开始：磁盘串扫描立刻跑（carkitd + accessoryd + ACCCarPlayService）。堆扫描已退役：build 44 证据 vm_region_recurse_64 首呼即回 268435459——task 端口对内存内省被内核阉割，结构性死路");
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         @autoreleasepool {
             // (1) carkitd 二进制本体：iOS 15 的真实路径是 CarKit.framework/Support/carkitd，
@@ -3245,86 +3257,20 @@ static void CWE15Report(NSString *source, NSDictionary<NSString *, NSMutableSet<
                     CFAbsoluteTimeGetCurrent() - started]);
                 CWE15Report(entry, found, log, 4);
             }
-        }
-    });
-    // (3) 堆扫描：等 E14 全部落定后读 carkitd 活内存。只用 vm_read_overwrite（ReadRemoteString
-    // 已证可用），4 MB 槽探测、连续 128 MB 以上的巨型区跳过（共享缓存映射），预算 512 MB。
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(24 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        pid_t pid = CWFindPID(@"carkitd");
-        if (pid <= 0) { log(@"E15 考古 · 堆扫描：carkitd 不在跑（门铃没拉起它），跳过"); return; }
-        mach_port_t task = MACH_PORT_NULL;
-        CWCrashBreadcrumb("E15·task_for_pid");
-        int tfp = task_for_pid(mach_task_self(), (int)pid, &task);
-        if (tfp != 0 || task == MACH_PORT_NULL) {
-            log([NSString stringWithFormat:@"E15 考古 · 堆扫描：task_for_pid(%d) 失败 %d——与 build 21 远程镜像探测同一权限面", (int)pid, tfp]);
-            return;
-        }
-        log([NSString stringWithFormat:@"E15 考古 · 堆扫描：carkitd pid=%d task 端口到手，区域枚举扫描（预算 512 MB）", (int)pid]);
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-            @autoreleasepool {
-                // build 40 定案：盲探 4MB 对齐槽 0 命中——carkitd 的映射不在那些
-                // 边界上。改用 mach_vm_region_recurse 枚举真实映射区域：跳过不可读
-                // 与巨型区（共享缓存镜像），逐区域分块读。前 40 个区域本身先打日志，
-                // 这就是“0 命中”谜底的解剖图——下一次再瞎猜地址区间就有据可依。
-                // mach_vm_region_recurse 不在 Darwin 模块里；vm_region_recurse_64
-                // （<mach/vm_map.h>，arm64 上同一实现）是 SDK 明确给出的替代。
-                vm_address_t address = 0;
-                vm_size_t size = 0;
-                natural_t depth = 0;
-                kern_return_t firstFailure = KERN_SUCCESS;
-                uint64_t const budget = 512ULL * 1024 * 1024;
-                uint64_t const chunkSize = 1024ULL * 1024;
-                uint64_t const giantLimit = 128ULL * 1024 * 1024;
-                uint8_t *buffer = malloc(1024 * 1024);
-                NSUInteger regions = 0, regionsLogged = 0, regionsReadable = 0, giantSkipped = 0;
-                uint64_t bytesScanned = 0;
-                NSUInteger readChunks = 0;
+            // (3) E21：accessoryd 与 ACCCarPlayService 本体——transport-server 协议
+            // 的另一端，0x4301 被吞的现场。四组 ACK 对照已证字节全部送达并被链路层
+            // 认账，卡点在这两个二进制肚子里的会话层翻译；磁盘直读扫会话/CarPlay
+            // 相关键名，命中的上下文常直接带出处理器前置条件与相邻键名。
+            for (NSString *path in @[@"/System/Library/PrivateFrameworks/CoreAccessories.framework/Support/accessoryd",
+                                     @"/System/Library/PrivateFrameworks/CoreAccessories.framework/XPCServices/ACCCarPlayService.xcp/ACCCarPlayService"]) {
+                NSData *data = [NSData dataWithContentsOfFile:path];
+                if (!data) { log([NSString stringWithFormat:@"E21 考古 · %@ 读不到（不存在或无权限）", path]); continue; }
+                log([NSString stringWithFormat:@"E21 考古 · %@ %lu 字节，会话键名扫描", path, (unsigned long)data.length]);
                 NSMutableDictionary *found = [NSMutableDictionary dictionary];
-                if (buffer) {
-                    while (bytesScanned < budget && regions < 200000) {
-                        vm_region_submap_info_data_64_t info;
-                        mach_msg_type_number_t infoCount = VM_REGION_SUBMAP_INFO_COUNT_64;
-                        kern_return_t kr = vm_region_recurse_64(task, &address, &size, &depth,
-                                                               (vm_region_recurse_info_t)&info, &infoCount);
-                        if (kr != KERN_SUCCESS) { firstFailure = kr; break; }
-                        if (info.is_submap) { depth++; continue; }
-                        regions++;
-                        if (regionsLogged < 40) {
-                            regionsLogged++;
-                            log([NSString stringWithFormat:@"E15 考古 · carkitd 区域 %lu：0x%llx + %llu KB（r%d w%d x%d，共享 %d）",
-                                (unsigned long)regionsLogged, (unsigned long long)address,
-                                (unsigned long long)(size >> 10),
-                                (info.protection & VM_PROT_READ) ? 1 : 0,
-                                (info.protection & VM_PROT_WRITE) ? 1 : 0,
-                                (info.protection & VM_PROT_EXECUTE) ? 1 : 0,
-                                (int)info.share_mode]);
-                        }
-                        if (!(info.protection & VM_PROT_READ)) { address += size; continue; }
-                        if (size > giantLimit) { giantSkipped++; address += size; continue; }
-                        regionsReadable++;
-                        for (uint64_t offset = 0; offset < size && bytesScanned < budget; offset += chunkSize) {
-                            uint64_t length = MIN(chunkSize, size - offset);
-                            vm_size_t got = 0;
-                            if (vm_read_overwrite(task, (vm_address_t)(address + offset), (vm_size_t)length,
-                                                  (vm_address_t)(uintptr_t)buffer, &got) != KERN_SUCCESS) continue;
-                            bytesScanned += got;
-                            readChunks++;
-                            CWScanBufferForKeywords(buffer, (size_t)got, CWE15HeapKeywords(), found, 8);
-                        }
-                        address += size;
-                    }
-                }
-                free(buffer);
-                mach_port_deallocate(mach_task_self(), task);
-                log([NSString stringWithFormat:@"E15 考古 · 堆扫描完成：区域 %lu 个（可读 %lu、巨型跳过 %lu）、实读 %lu MB（%lu 块）",
-                    (unsigned long)regions, (unsigned long)regionsReadable, (unsigned long)giantSkipped,
-                    (unsigned long)(bytesScanned >> 20), (unsigned long)readChunks]);
-                if (firstFailure != KERN_SUCCESS)
-                    log([NSString stringWithFormat:@"E15 考古 · 区域枚举提前终止：vm_region_recurse_64 返回 %d——%s",
-                        (int)firstFailure, regions == 0 ? "第一次调用即失败（上次 0 区域之谜）" : "中途失败"]);
-                CWE15Report(@"carkitd堆", found, log, 8);
+                CWScanBufferForKeywords(data.bytes, (size_t)data.length, CWE21SessionKeywords(), found, 8);
+                CWE15Report([NSString stringWithFormat:@"E21·%@", path.lastPathComponent], found, log, 6);
             }
-        });
+        }
     });
 }
 - (void)reportDiag:(NSString *)text {

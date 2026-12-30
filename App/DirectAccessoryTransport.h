@@ -128,13 +128,26 @@ void CWCrashBreadcrumb(const char *crumb);
 /// entry-point inventories; accessoryd swallows 0x4301, but its protocol may
 /// carry a direct session entry.
 + (void)logCoreAccessoriesXPCInterfaces:(void (^)(NSString *message))log;
-/// E16/E20 (instance): call the never-tried direct session entry
-/// carPlayStartSessionForConnectionID:properties: on the ACCCarPlay instance (the
-/// channel E6 proved live and replying), and read back accessoryd's view of us
-/// (identifier/accessoryInfo/properties/authenticated) via the transport-server
-/// protocol's reply-block form — XPC-deserialized objects instead of the client
-/// getter whose raw values caused the build 37/39/40 crashes.
-- (void)attemptDirectCarPlaySessionStart:(void (^)(NSString *message))log;
+/// E16 (instance, build 45 runs it alone at +30s): call the never-tried direct
+/// session entry carPlayStartSessionForConnectionID:properties: on the ACCCarPlay
+/// instance (the channel E6 proved live and replying). systemIdentifier is the
+/// 0x4300 system-generated identifier (MAC style preferred) added to the second
+/// round's properties dictionary. The old E20 6-call battery on the shared
+/// serverConnection is retired: the four-run ACK differential (build 40 ×2 / 43 /
+/// 44) proved it kills the transport-server link the moment it runs.
+- (void)attemptDirectCarPlaySessionStart:(nullable NSString *)systemIdentifier log:(void (^)(NSString *message))log;
+/// E20 successor (instance, +40s): ONE transport-server readback,
+/// propertiesForConnectionWithUUID:withReply:, with a real NSUUID argument —
+/// the single-variable test of the NSString-UUID-decode-failure kill hypothesis.
+/// At +40s every 0x4301/0x4302 is already sent, so even if it still kills the
+/// link nothing of value is lost; a reply means the hypothesis is confirmed AND
+/// we finally see accessoryd's own view of our connection.
+- (void)attemptTransportServerReadback:(void (^)(NSString *message))log;
+/// E22: entitlements of the legitimate CarPlay clients that are actually running
+/// (SpringBoard etc.), located via proc_pidpath from the live process table.
+/// The Car/Play-related keys they hold and we lack are candidate admission keys
+/// for carkitd/accessoryd (testable by adding them to the TrollStore injection).
++ (void)logCarPlayClientEntitlements:(void (^)(NSString *message))log;
 /// E12: write the missing CarKit-side pairing record. CoreAccessories'
 /// carplay.plist already archives us as a paired vehicle; CarKit's side is
 /// empty (allVehicles nil, plists absent) — likely the eligibility gate
@@ -151,16 +164,18 @@ void CWCrashBreadcrumb(const char *crumb);
 + (void)startCarPlayControlAdvertisement:(void (^)(NSString *message))log;
 /// E14: restart carkitd. CoreAccessories wrote our pairing record into carplay.plist
 /// DURING the session — after carkitd had started with an empty table. kill() (clean)
-/// with task_terminate fallback; launchd respawns it and it re-reads its stores. Phase 2
-/// mirrors the record into the CarKit-side candidate store files, restarts again, then
-/// presses the doorbell on the fresh daemon and reads the pairing table back.
+/// with task_terminate fallback; launchd respawns it and it re-reads its stores.
+/// The phase-2 mirror write is retired (build 45): the pairings.plist survived 20
+/// days and a fresh carkitd start, and was still ignored.
 + (void)restartCarkitdAndReprobe:(void (^)(NSString *message))log;
-/// E15: carkitd archaeology. (1) the carkitd binary read straight off disk, (2) the
-/// dyld shared cache streamed for CarKit key names — where the daemons' read/write
-/// code lives and which keys sit next to it, (3) the live carkitd task's memory
-/// scanned for our identifiers and pairing field names, so rejection state parsed in
-/// memory becomes visible.
-+ (void)carkitdMemoryAndStringArchaeology:(void (^)(NSString *message))log;
+/// E15/E21: daemon binary archaeology. (1) the carkitd binary read straight off
+/// disk, (2) the dyld shared cache streamed for CarKit key names — where the
+/// daemons' read/write code lives and which keys sit next to it, (3) E21: the
+/// accessoryd and ACCCarPlayService binaries scanned for session-layer keywords —
+/// the transport-server side that swallows 0x4301. The live-memory heap scan is
+/// retired (build 45): vm_region_recurse_64 returns 268435459 on first call, the
+/// kernel refuses memory introspection on the task port.
++ (void)daemonBinaryArchaeology:(void (^)(NSString *message))log;
 /// Create and destroy connections with types 0–5 to map which types this
 /// CoreAccessories build accepts; the accepted type decides how sessions see us.
 - (void)sweepConnectionTypes;

@@ -471,6 +471,11 @@ final class SameDeviceProbe {
                 DirectAccessoryTransport.logDaemonEntitlements { [weak self] message in
                     DispatchQueue.main.async { self?.onLog?(message) }
                 }
+                // E22：合法 CarPlay 客户端（SpringBoard 等）的 entitlement——它们有而
+                // 我们没有的键就是候选准入钥匙（carkitd/accessoryd 主动拒的标准理由）。
+                DirectAccessoryTransport.logCarPlayClientEntitlements { [weak self] message in
+                    DispatchQueue.main.async { self?.onLog?(message) }
+                }
                 // E6 只读预言机 + E9 参考 PoC 权利对比：资格判定是"消息没人应答"之外
                 // 独立可问的一条线，ACCCarPlayService 常驻进程直答。
                 DirectAccessoryTransport.logACCCarPlayOracles { [weak self] message in
@@ -542,23 +547,26 @@ final class SameDeviceProbe {
                     DirectAccessoryTransport.logCoreAccessoriesXPCInterfaces { [weak self] message in
                         DispatchQueue.main.async { self?.onLog?(message) }
                     }
-                    // E16/E20：直呼 carPlayStartSessionForConnectionID + transport-server
-                    // 安全读回（同一窗口内 ACC 连接与端点 UUID 都还活着）。
-                    self.transport.attemptDirectCarPlaySessionStart { [weak self] message in
+                    // E16（build 45 起单独跑）：直呼 carPlayStartSessionForConnectionID。
+                    // 旧 E20 六连呼已退役——四组 ACK 对照证明它一跑就掐死传输连接；E16
+                    // 独跑后链路死活（心跳/ACK）就是 E16 清白与否的直接 A/B。identifier
+                    // 用 0x4300 系统生成标识（MAC 风格优先）。
+                    let systemIdentifier = self.availableTransports.first(where: { $0.identifier.contains(":") })?.identifier
+                        ?? self.availableTransports.first?.identifier
+                    self.transport.attemptDirectCarPlaySessionStart(systemIdentifier) { [weak self] message in
                         DispatchQueue.main.async { self?.onLog?(message) }
                     }
                     // E12：补 CarKit 侧配对记录（saveVehicle 写入实验）。
                     DirectAccessoryTransport.attemptVehiclePairingWrite { [weak self] message in
                         DispatchQueue.main.async { self?.onLog?(message) }
                     }
-                    // E14/E15 也在这最后一扇守卫窗里排队：E14 内部先等 12 秒才动手杀
+                    // E14/E15/E21 也在这最后一扇守卫窗里排队：E14 内部先等 12 秒才动手杀
                     // carkitd（E12 的 fetch/save 回复到齐之后），各阶段全部排在会话
-                    // finish 的 generation 换代之后——不受影响；E15 磁盘扫描立刻跑，
-                    // 堆扫描内部等 24 秒（E14 的第二次重启与重新按门铃之后）。
+                    // finish 的 generation 换代之后——不受影响；E15/E21 磁盘扫描立刻跑。
                     DirectAccessoryTransport.restartCarkitdAndReprobe { [weak self] message in
                         DispatchQueue.main.async { self?.onLog?(message) }
                     }
-                    DirectAccessoryTransport.carkitdMemoryAndStringArchaeology { [weak self] message in
+                    DirectAccessoryTransport.daemonBinaryArchaeology { [weak self] message in
                         DispatchQueue.main.async { self?.onLog?(message) }
                     }
                 }
@@ -569,11 +577,6 @@ final class SameDeviceProbe {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
                     guard let self, self.active, self.generation == run else { return }
                     self.transport.dumpConnectionState("首个 0x4301 后 5 秒")
-                    // E16/E20 提前：+30s 时 ACC 传输连接已死（E20 只收到 4099/4097），
-                    // transport-server 活着的窗口只有握手刚完成的这几秒。晚跑保留作对照。
-                    self.transport.attemptDirectCarPlaySessionStart { [weak self] message in
-                        DispatchQueue.main.async { self?.onLog?(message) }
-                    }
                 }
             }
             if !requested && expectsLocalControl {
@@ -594,6 +597,11 @@ final class SameDeviceProbe {
                     guard let self, self.active, self.generation == run else { return }
                     self.transport.dumpConnectionState("等待 40 秒后（超时前）")
                     self.probeMachServices(tag: "40 秒复探")
+                    // E20 收敛版（+40 秒）：全部 0x4301/0x4302 已发完，一次 NSUUID 单
+                    // 读回——它若仍掐线也零损失，若回数据即杀线假设验证大丰收。
+                    self.transport.attemptTransportServerReadback { [weak self] message in
+                        DispatchQueue.main.async { self?.onLog?(message) }
+                    }
                 }
             }
             if experimentStopSession {
