@@ -608,7 +608,9 @@ final class SameDeviceProbe {
                     self.probeMachServices(tag: "40 秒复探")
                     // E20 收敛版（+40 秒）：全部 0x4301/0x4302 已发完，一次 NSUUID 单
                     // 读回——它若仍掐线也零损失，若回数据即杀线假设验证大丰收。
-                    self.transport.attemptTransportServerReadback { [weak self] message in
+                    // Swift 导入名是 attemptServerReadback：导入器按“省略多余词”规则
+                    // 把 Transport 去掉（与类名 DirectAccessoryTransport 的末词匹配）。
+                    self.transport.attemptServerReadback { [weak self] message in
                         DispatchQueue.main.async { self?.onLog?(message) }
                     }
                     // E23 框架回声：E20 单读回后的框架侧反应（链路死亡/存活时

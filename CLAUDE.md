@@ -23,6 +23,7 @@
 - `NSPropertyListSerialization propertyWithData:` 不存在 → 真名 `propertyListWithData:options:format:error:`。
 - ObjC 类名不是 Swift 名：`NetService` 编译错 → `NSNetService`；setter 同理 `setTXTRecord:` → `setTXTRecordData:`。
 - Swift 导入会改 ObjC 名：`processDetailFor:` → Swift 的 `processDetail(for:)`；Swift 里 `ButtonLog.shared.record` 混当静态调用也是错。
+- Swift 导入器的“省略多余词”会删掉与接收者类名末词相同的词：`DirectAccessoryTransport` 上的 `attemptTransportServerReadback:` 导入为 `attemptServerReadback(_:)`（build 48 唯一 error：'attemptTransportServerReadback' has been renamed to 'attemptServerReadback(_:)'）。类名末词=Transport 的方法别在 Swift 里按 ObjC 名调，CI 报错会直接给新名。
 - `mach_vm_region_recurse` 链接期存在但头文件不在 Darwin 模块（隐式声明 = error）→ SDK 指定替代 `vm_region_recurse_64`（`<mach/vm_map.h>`，arm64 同一实现），参数类型 `vm_address_t`/`vm_size_t`、info 强转 `vm_region_recurse_info_t`。
 
 ## 3. iOS SDK 缺失的头文件 → 本地声明（注意别和真头文件对撞）
